@@ -18,6 +18,20 @@
 #                                         "24h"/"12h"/"7d"/seconds -> also rebuild on a timer
 #   WINDOWS_ISO_WORK        ""         -> scratch dir (default /config/winiso-work)
 #
+# Optional injection-archive builder (beta; off unless INJECTION_BUILD=true):
+#   INJECTION_BUILD         false      -> true builds a WinPE injection .zip at start
+#   INJECTION_SRC           ""         -> a mounted folder of YOUR injection content
+#                                         (enroll.ppkg, $OEM$, autounattend fallback),
+#                                         copied into the archive root. Empty = drivers only
+#   INJECTION_FILENAME      injection  -> output basename (-> /config/injection/<name>.zip
+#                                         unless INJECTION_OUT_DIR is set); bind it once in
+#                                         iVentoy and it is replaced in place thereafter
+#   INJECTION_PAGES         849936     -> Intel download page id(s) for VMD/RST drivers,
+#                                         comma-separated (849936 = 12th-15th Gen VMD)
+#   INJECTION_SCHEDULE      ""         -> build once per start (default); "24h"/seconds -> timer
+#   INJECTION_OUT_DIR       ""         -> output dir (default /config/injection)
+#   INJECTION_WORK          ""         -> scratch dir (default /config/winject-work)
+#
 # Volumes: /config (settings, scripts, logs, download cache), /iso (ISO files).
 set -Eeuo pipefail
 
@@ -175,10 +189,40 @@ else
   log "Windows ISO builder disabled (set WINDOWS_ISO=latest, or e.g. 26H2, to enable)"
 fi
 
+# ------------------------------------------------ optional injection-archive builder
+inject_pid=""
+build_inject_once() {
+  local args=( --out "${INJECTION_OUT_DIR:-$CONFIG/injection}" --out-name "${INJECTION_FILENAME:-injection}"
+               --work "${INJECTION_WORK:-$CONFIG/winject-work}" --pages "${INJECTION_PAGES:-849936}" )
+  [ -n "${INJECTION_SRC:-}" ] && args+=( --src "$INJECTION_SRC" )
+  log "injection builder: winject-build ${args[*]}"
+  /usr/local/bin/winject-build "${args[@]}" 2>&1 | sed 's/^/[winject] /' \
+    || log "WARNING: injection build failed; leaving any existing archive in place"
+}
+build_inject_loop() {
+  build_inject_once
+  local every; every=$(to_seconds "${INJECTION_SCHEDULE:-}")
+  if [ -n "$every" ] && [ "$every" -gt 0 ] 2>/dev/null; then
+    while sleep "$every"; do log "injection builder: scheduled rebuild check"; build_inject_once; done
+  else
+    log "injection builder: one-shot (set INJECTION_SCHEDULE to also rebuild on a timer)"
+  fi
+}
+inj_enabled="${INJECTION_BUILD:-false}"; inj_enabled="${inj_enabled,,}"
+if [ "$inj_enabled" = "true" ]; then
+  log "Injection builder enabled; building in the background"
+  build_inject_loop &
+  inject_pid=$!
+else
+  log "Injection builder disabled (set INJECTION_BUILD=true to enable)"
+fi
+
 stop() {
   log "Stopping iVentoy"
   [ -n "$builder_pid" ] && kill -TERM "$builder_pid" 2>/dev/null || true
+  [ -n "$inject_pid" ] && kill -TERM "$inject_pid" 2>/dev/null || true
   pkill -TERM -f /usr/local/bin/winiso-build 2>/dev/null || true
+  pkill -TERM -f /usr/local/bin/winject-build 2>/dev/null || true
   kill -TERM "$pid" 2>/dev/null || true
   for _ in $(seq 1 20); do
     kill -0 "$pid" 2>/dev/null || break

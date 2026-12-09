@@ -164,7 +164,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            wimtools cabextract xmlstarlet xorriso openssl curl
+            wimtools cabextract xmlstarlet xorriso openssl curl p7zip-full zip
 
       - name: Verify the pinned Microsoft Root CA 2011
         run: |
@@ -185,3 +185,11 @@ jobs:
             || { echo "::error::dynamic catalog not verified (fell back to the static fwlink?)"; exit 1; }
           grep -q "dry-run: would build" "$RUNNER_TEMP/dry.log" \
             || { echo "::error::builder did not resolve a Windows 11 build to make"; exit 1; }
+
+      - name: Dry-run the Intel VMD driver resolve
+        run: |
+          set -euo pipefail
+          bash iso-builder/winject-build \
+            --out "$RUNNER_TEMP/inj" --work "$RUNNER_TEMP/injwork" --dry-run 2>&1 | tee "$RUNNER_TEMP/inj.log"
+          grep -q "driver page 849936 -> bucket" "$RUNNER_TEMP/inj.log" \
+            || { echo "::error::Intel VMD driver page 849936 did not resolve to a download bucket (Intel changed their CDN?)"; exit 1; }

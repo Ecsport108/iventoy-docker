@@ -24,6 +24,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl procps \
       wimtools cabextract xmlstarlet xorriso openssl \
+      p7zip-full zip \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=shim /src/nosysmount.so /usr/local/lib/nosysmount.so
@@ -32,7 +33,10 @@ COPY rootfs/ /
 # Microsoft Root CA 2011 it uses to verify the dynamic Windows Update catalog.
 COPY iso-builder/winiso-build /usr/local/bin/winiso-build
 COPY iso-builder/ms-root-2011.pem /usr/local/share/winiso/ms-root-2011.pem
-RUN chmod 0755 /usr/local/bin/iventoy-entrypoint /usr/local/bin/winiso-build
+# Optional injection-archive builder (beta): auto-pulls the Intel VMD/RST driver and
+# merges your injection content into a WinPE injection .zip.
+COPY iso-builder/winject-build /usr/local/bin/winject-build
+RUN chmod 0755 /usr/local/bin/iventoy-entrypoint /usr/local/bin/winiso-build /usr/local/bin/winject-build
 
 ENV IVENTOY_PINNED_VERSION=$IVENTOY_VERSION \
     IVENTOY_PINNED_SHA256=$IVENTOY_SHA256 \
@@ -42,7 +46,12 @@ ENV IVENTOY_PINNED_VERSION=$IVENTOY_VERSION \
     WINDOWS_ISO_FILENAME="" \
     WINDOWS_ISO_DELETE_OLD=false \
     WINDOWS_ISO_LANG=en-us \
-    WINDOWS_ISO_SCHEDULE=""
+    WINDOWS_ISO_SCHEDULE="" \
+    INJECTION_BUILD=false \
+    INJECTION_SRC="" \
+    INJECTION_FILENAME=injection \
+    INJECTION_PAGES=849936 \
+    INJECTION_SCHEDULE=""
 
 LABEL org.opencontainers.image.title="iVentoy (unofficial container)" \
       org.opencontainers.image.description="Runs the official iVentoy PXE server without privileged mode; downloads and verifies the official release at first start. Not affiliated with iVentoy." \

@@ -95,6 +95,29 @@ Notes:
 - Because this toolchain can't write UDF, an oversized `install.wim` is split into `install.swm` parts (<4 GiB each). Windows Setup auto-detects the split set — the installed OS is identical.
 - The builder only runs at container start (plus any timer), so a nightly container restart already keeps `latest` fresh.
 
+## Optional: Windows driver-injection builder (beta)
+
+For unattended Windows installs on modern Intel machines, WinPE often can't see the NVMe disk until the **Intel VMD/RST storage driver** is loaded. iVentoy's *injection* feature solves this by extracting an archive into WinPE (`X:\`) at boot. This builder assembles that archive for you: it **pulls the current Intel VMD/RST driver straight from Intel's download CDN**, extracts it in userspace, and merges it with your own injection content into one `.zip`. Off by default; set `INJECTION_BUILD=true`.
+
+> **Beta, best-effort, no guarantees.** It relies on Intel's undocumented download-redirect behaviour and the internal packing of `SetupRST.exe`; either can change at any Intel release. It stages *unmodified* Intel driver files.
+
+How it works: for each Intel download **page id** you list, it resolves that page's *current* driver via Intel's `cdrdv2` content redirect, downloads `SetupRST.exe`, and extracts the `.inf/.sys/.cat` (via `7z`, twice — the driver is a zip embedded in the installer's PE). It stages those under `$WinPEDriver$\` (WinPE auto-loads anything there) and copies your `--src` content in at the archive root. If nothing changed, it does nothing.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `INJECTION_BUILD` | `false` | `true` builds the injection archive at start |
+| `INJECTION_SRC` | *(empty)* | A mounted folder of **your** injection content — `enroll.ppkg`, an `$OEM$` tree, an `autounattend.xml` fallback — copied in at the archive root. Empty = drivers-only archive |
+| `INJECTION_FILENAME` | `injection` | Output basename → `/config/injection/injection.zip`. Bind it once in iVentoy; it's replaced in place after that |
+| `INJECTION_PAGES` | `849936` | Comma-separated Intel download page id(s). `849936` = Intel RST/VMD driver, 12th–15th Gen (covers VMD on all current platforms). Add ids for other generations |
+| `INJECTION_SCHEDULE` | *(empty)* | Empty → build once per start. `24h`/`7d`/seconds → also rebuild on a timer |
+| `INJECTION_OUT_DIR` | `/config/injection` | Where the archive is written |
+
+Notes:
+- The archive layout produced is `$WinPEDriver$\rst-<id>\…` (drivers) plus everything from your `INJECTION_SRC`. That matches the WinPE/`$OEM$` conventions Windows Setup expects.
+- **You still bind the archive once** per Windows ISO in iVentoy's *Image Management* page. Because the filename is stable and replaced in place, iVentoy picks up new builds with no re-binding.
+- Finding the Intel page id: open the driver's page on Intel's site; the id is the number in the URL (e.g. `…/download/849936/…`).
+- If Intel changes `SetupRST.exe`'s packing, the build fails safe — it logs and keeps the last-good archive.
+
 ## Volumes
 
 | Container path | Contents |

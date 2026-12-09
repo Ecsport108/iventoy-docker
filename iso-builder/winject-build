@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# winject-build -- assemble an iVentoy injection archive (.zip) for unattended Windows
+# installs: auto-pull the current Intel VMD/RST F6 storage driver straight from Intel's
+# download CDN, extract it entirely in userspace, and merge it with your own injection
+# content (enroll.ppkg, $OEM$, an autounattend.xml fallback) into one archive.
+#
+# BETA / best-effort: it relies on Intel's undocumented download-redirect behaviour and
+# on the internal packing of SetupRST.exe. Either can change at any Intel release. It
+# produces *stock* Intel driver files (unmodified) plus whatever you put in --src.
+#
+#   winject-build --out <dir> --out-name <name> [--src <dir>] [options]
+#
+# The injection archive extracts to X:\ in WinPE. Layout produced:
+#   $WinPEDriver$\rst-<id>\{iaStorVD.inf,.sys,.cat}   <- auto-pulled Intel VMD driver(s)
+#   <everything from --src, copied in at the archive root>   <- your $OEM$, autounattend, etc.
+# WinPE auto-loads any driver under X:\$WinPEDriver$, so no run-script is needed.
+#
+# Options:
+#   --out DIR         where the finished .zip is placed (atomic move). Required.
+#   --out-name NAME   output basename (no .zip); default "injection"
+#   --src DIR         your injection content, copied into the archive root (optional but
+#                     usually required for a real build: enroll.ppkg, $OEM$, autounattend)
+#   --work DIR        scratch dir (default: <out>/.winject-work)
+#   --pages LIST      comma-separated Intel download page IDs to pull VMD/RST drivers from.
+#                     Default 849936 (Intel RST/VMD driver, 12th-15th Gen; covers VMD on
+#                     all current platforms). Each page auto-resolves to its CURRENT driver.
+#   --exe-name NAME   installer filename inside the Intel bucket (default SetupRST.exe)
+#   --no-drivers      skip the Intel pull; archive only --src content
+#   --force           rebuild even if nothing changed
+#   --dry-run         resolve the current Intel driver(s) and decide only; build nothing
+#
+# Deps: curl, 7z (p7zip-full), zip, sha256sum.
+set -Eeuo pipefail
+
+log(){ echo "[winject $(date -u +%H:%M:%S)] $*" >&2; }
+die(){ echo "[winject] ERROR: $*" >&2; exit 1; }
+
+# ----------------------------------------------------------------- args
+OUT=""; NAME="injection"; SRC=""; WORK=""; PAGES="849936"; EXE_NAME="SetupRST.exe"
+NODRV=0; FORCE=0; DRYRUN=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --out)      OUT="$2"; shift 2;;
+    --out-name) NAME="$(echo "$2" | sed 's/\.zip$//I')"; shift 2;;
+    --src)      SRC="$2"; shift 2;;
+    --work)     WORK="$2"; shift 2;;
+    --pages)    PAGES="$2"; shift 2;;
+    --exe-name) EXE_NAME="$2"; shift 2;;
+    --no-drivers) NODRV=1; shift;;
+    --force)    FORCE=1; shift;;
+    --dry-run)  DRYRUN=1; shift;;
+    *) die "unknown arg: $1";;
+  esac
+done
+[ -n "$OUT" ] || die "--out is required"
+WORK="${WORK:-$OUT/.winject-work}"
+UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+CDR="https://cdrdv2.intel.com/v1/dl/getContent"
+MIRROR="https://downloadmirror.intel.com"
+
+for t in curl 7z zip sha256sum; do command -v "$t" >/dev/null 2>&1 || die "missing dependency: $t"; done
+mkdir -p "$WORK"
+ARCHIVE="$OUT/${NAME}.zip"
+STATE="$ARCHIVE.state"   # records the input fingerprint that produced the current archive
+
+# resolve_bucket PAGEID -> echoes the current downloadmirror bucket id, or empty on failure.
+# Intel's getContent redirects a stable page id to the current release's mirror bucket.
+resolve_bucket(){
+  local id="$1" loc
+  loc=$(curl -fsS -A "$UA" -o /dev/null -w '%{redirect_url}' --max-time 30 "$CDR/$id" 2>/dev/null) || loc=""
+  # loc looks like https://downloadmirror.intel.com/<bucket>/<somefile>
+  echo "$loc" | sed -nE 's#^https?://downloadmirror\.intel\.com/([0-9]+)/.*#\1#p'
+}
+
+# For each page: find the current bucket, note the SetupRST.exe it offers (size+etag as a
+# cheap version signal without downloading the whole 8 MB). Fills PLAN (id|bucket|sig).
+PLAN=()
+plan_drivers(){
+  local id bucket url sig
+  IFS=',' read -ra IDS <<< "$PAGES"
+  for id in "${IDS[@]}"; do
+    id=$(echo "$id" | tr -d ' '); [ -n "$id" ] || continue
+    bucket=$(resolve_bucket "$id")
+    [ -n "$bucket" ] || { log "WARN: page $id did not resolve to a download bucket; skipping"; continue; }
+    url="$MIRROR/$bucket/$EXE_NAME"
+    # HEAD for a cheap version signal (ETag, else Content-Length) without the 8 MB download;
+    # don't fail the whole run on one page.
+    sig=$(curl -fsSI -A "$UA" --max-time 30 "$url" 2>/dev/null | tr -d '\r' \
+          | awk 'BEGIN{e="";c=""} tolower($1)=="etag:"{e=$2} tolower($1)=="content-length:"{c=$2} END{print (e!=""?e:c)}')
+    [ -n "$sig" ] || { log "WARN: $EXE_NAME not found for page $id (bucket $bucket); skipping"; continue; }
+    log "driver page $id -> bucket $bucket ($EXE_NAME sig $sig)"
+    PLAN+=("$id|$bucket|$sig")
+  done
+}
+
+# fingerprint of all inputs -> used to skip rebuilds when nothing changed.
+fingerprint(){
+  { printf '%s\n' "${PLAN[@]}"
+    [ -n "$SRC" ] && [ -d "$SRC" ] && ( cd "$SRC" && find . -type f -printf '%p %s %T@\n' 2>/dev/null | sort )
+  } | sha256sum | cut -d' ' -f1
+}
+
+# pull_and_extract id bucket -> stages drivers under $STAGE/\$WinPEDriver\$/rst-<id>/
+pull_and_extract(){
+  local id="$1" bucket="$2" exe="$WORK/setup-$id.exe" d="$WORK/x-$id"
+  rm -rf "$d"; mkdir -p "$d"
+  log "downloading $EXE_NAME (page $id, bucket $bucket)"
+  curl -fL --retry 3 -A "$UA" --max-time 300 -o "$exe" "$MIRROR/$bucket/$EXE_NAME" || die "driver download failed (page $id)"
+  # SetupRST.exe is a packed PE: the payload is a zip embedded in its .text section.
+  # First unpack the PE sections, then unpack .text as an archive.
+  7z x -y -o"$d/pe" "$exe" >/dev/null 2>&1 || die "7z could not open $EXE_NAME (page $id)"
+  [ -f "$d/pe/.text" ] || die "no .text section in $EXE_NAME (page $id); Intel may have changed the packing"
+  7z x -y -o"$d/drv" "$d/pe/.text" >/dev/null 2>&1 || die "could not extract the driver payload from .text (page $id)"
+  # Collect every driver (.inf + its .sys + .cat). WinPE scans $WinPEDriver$ recursively.
+  local dest="$STAGE/\$WinPEDriver\$/rst-$id"; mkdir -p "$dest"
+  local inf n=0
+  while IFS= read -r inf; do
+    cp -f "$inf" "$dest"/ 2>/dev/null || true
+    n=$((n+1))
+  done < <(find "$d/drv" -iname '*.inf')
+  find "$d/drv" \( -iname '*.sys' -o -iname '*.cat' \) -exec cp -f {} "$dest"/ \; 2>/dev/null || true
+  [ "$n" -gt 0 ] || die "no .inf driver found in the Intel payload (page $id)"
+  # Sanity: a signed driver set needs .inf + .sys + .cat.
+  ls "$dest"/*.inf >/dev/null 2>&1 && ls "$dest"/*.sys >/dev/null 2>&1 \
+    || die "incomplete driver set staged for page $id (.inf/.sys missing)"
+  ls "$dest"/*.cat >/dev/null 2>&1 || log "WARN: no .cat for page $id; driver may fail to load under Secure Boot"
+  local ver; ver=$(iconv -f UTF-16LE -t UTF-8 "$dest"/*.inf 2>/dev/null | grep -aiE '^DriverVer' | head -1 \
+                   | sed -E 's/.*=\s*//; s/\s*$//' || true)
+  log "staged $n driver(s) for page $id${ver:+  (DriverVer $ver)}"
+}
+
+# ----------------------------------------------------------------- main
+[ "$NODRV" = 1 ] || plan_drivers
+[ "$NODRV" = 1 ] || [ "${#PLAN[@]}" -gt 0 ] || die "no Intel drivers could be resolved (and --no-drivers not set)"
+
+FP=$(fingerprint)
+if [ -f "$ARCHIVE" ] && [ "$FORCE" = 0 ] && [ -f "$STATE" ] && [ "$(cat "$STATE" 2>/dev/null)" = "$FP" ]; then
+  log "injection archive already current -> $ARCHIVE"; exit 0
+fi
+[ "$DRYRUN" = 0 ] || { log "dry-run: would build $ARCHIVE (drivers: ${#PLAN[@]} page(s), src: ${SRC:-none})"; exit 0; }
+
+STAGE="$WORK/stage"; rm -rf "$STAGE"; mkdir -p "$STAGE"
+if [ "$NODRV" = 0 ]; then
+  for row in "${PLAN[@]}"; do IFS='|' read -r id bucket _sig <<< "$row"; pull_and_extract "$id" "$bucket"; done
+fi
+# Merge user content at the archive root (their $OEM$, autounattend.xml, etc.)
+if [ -n "$SRC" ]; then
+  [ -d "$SRC" ] || die "--src '$SRC' is not a directory"
+  log "merging injection content from $SRC"
+  cp -a "$SRC"/. "$STAGE"/ 2>/dev/null || die "failed to copy --src content"
+fi
+[ -n "$(ls -A "$STAGE" 2>/dev/null)" ] || die "nothing to archive (no drivers and no --src)"
+
+TMP="$WORK/.${NAME}.building.zip"; rm -f "$TMP"
+log "packaging injection archive"
+( cd "$STAGE" && zip -r -q -X "$TMP" . ) || die "zip failed"
+[ -s "$TMP" ] || die "archive is empty"
+
+mkdir -p "$OUT"
+mv -f "$TMP" "$ARCHIVE"
+echo "$FP" > "$STATE"
+log "done: $ARCHIVE ($(du -h "$ARCHIVE" | cut -f1))"
+# Clean scratch (keep nothing large between runs).
+rm -rf "$STAGE" "$WORK"/x-* "$WORK"/pe "$WORK"/setup-*.exe "$WORK"/.*.building.zip 2>/dev/null || true

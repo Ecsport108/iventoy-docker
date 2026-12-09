@@ -25,6 +25,13 @@ mkdir -p "$work/config" "$work/iso"
 # capabilities, so it can't override stricter permissions.
 chmod -R a+rwX "$work"
 
+# iVentoy won't start a PXE server with an empty image folder, so drop in one
+# tiny valid ISO, built with the image's own xorriso (no host tools or network).
+docker run --rm -v "$work/iso:/out" --entrypoint /usr/bin/xorriso "$image" \
+  -as mkisofs -quiet -V SMOKE -o /out/smoke.iso /etc/hostname >/dev/null 2>&1 \
+  || { echo "SMOKE TEST FAILED: could not create the test ISO"; exit 1; }
+chmod a+rX "$work/iso/smoke.iso"
+
 # Default bridge (has outbound internet via NAT on CI) so the entrypoint can
 # fetch and verify iVentoy for real.
 docker run -d --name "$name" \

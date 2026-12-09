@@ -44,7 +44,7 @@ The first start needs internet access to download iVentoy (about 28 MB). After t
 
 ### Networking
 
-**Host networking (default).** PXE relies on broadcasts, which don't cross Docker's bridge network. With host networking, iVentoy uses the server's IP. Ports used: 67, 69 and 4011/udp; 26000, 16000, 10809, 3260, 10445 and 12049/tcp. Make sure nothing else on the host uses them.
+**Host networking (default).** PXE relies on broadcasts, which don't cross Docker's bridge network. With host networking, iVentoy uses the server's IP. Ports used: 67, 69 and 4011/udp; 26000, 16000, 16001 (HTTPS boot), 10809, 3260, 10445 and 12049/tcp. Make sure nothing else on the host uses them.
 
 **Dedicated IP (`br0`/custom network).** Set Network Type to your custom network, give it a **fixed IP outside your DHCP server's pool**, and in Extra Parameters replace `--cap-add=NET_BIND_SERVICE` with:
 ```

@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>iVentoy</Name>
+  <Repository>ghcr.io/ecsport108/iventoy:latest</Repository>
+  <Registry>https://github.com/Ecsport108/iventoy-docker/pkgs/container/iventoy</Registry>
+  <Network>host</Network>
+  <MyIP/>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/Ecsport108/iventoy-docker/issues</Support>
+  <Project>https://www.iventoy.com</Project>
+  <Overview>Unofficial container for the iVentoy PXE server (network-boot ISO files), built for Unraid. Runs WITHOUT privileged mode and with every capability dropped except NET_BIND_SERVICE. The image does not include iVentoy: on first start it downloads the official release from iVentoy's GitHub and verifies its SHA-256. iVentoy Free is for personal, non-commercial use only (see its EULA); business use needs an iVentoy Pro license. Not affiliated with iVentoy.</Overview>
+  <Category>Network:Other Tools:</Category>
+  <WebUI>http://[IP]:[PORT:26000]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/Ecsport108/iventoy-docker/main/unraid/iventoy.xml</TemplateURL>
+  <Icon/>
+  <ExtraParams>--cap-drop=ALL --cap-add=NET_BIND_SERVICE --security-opt=no-new-privileges</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <Requires>Host networking (default) so PXE/DHCP broadcasts reach iVentoy. For a dedicated IP instead, see the README.</Requires>
+  <Config Name="Appdata" Target="/config" Default="/mnt/user/appdata/iventoy" Mode="rw" Description="Settings (data/), auto-install scripts and injection archives (user/), logs (log/) and the download cache (cache/)." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/iventoy</Config>
+  <Config Name="ISO folder" Target="/iso" Default="/mnt/user/isos/iVentoy" Mode="ro" Description="ISO files iVentoy offers on its boot menu (subfolders allowed). Read-only. Use a dedicated folder: every ISO in it appears on the menu." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/isos/iVentoy</Config>
+  <Config Name="iVentoy version" Target="IVENTOY_VERSION" Default="" Mode="" Description="Leave empty (recommended) for the iVentoy version this image was tested with; the image updates when a newer version passes its tests. 'latest' = newest upstream release at every start (untested). Or a version such as 1.0.51 to pin or roll back." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Auto-start PXE" Target="AUTO_START_PXE" Default="true" Mode="" Description="Start the PXE service at container start with the saved settings (true/false). Start it once from the web UI first so the settings exist." Type="Variable" Display="advanced" Required="false" Mask="false">true</Config>
+  <Config Name="Web UI port" Target="26000" Default="26000" Mode="tcp" Description="iVentoy's web UI port. Fixed by iVentoy; listed so the WebUI link works." Type="Port" Display="advanced" Required="true" Mask="false">26000</Config>
+</Container>

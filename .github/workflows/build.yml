@@ -1,0 +1,148 @@
+name: build
+
+# Daily: if iVentoy has a new release, verify it, test it and publish an image
+# for it. Weekly: rebuild the current version to pick up base-image patches.
+# On push: rebuild the current version (Dockerfile or script changes).
+on:
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if nothing changed
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "unraid/**", "LICENSE"]
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: ventoy/PXE
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Decide what to build
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          read -r pinned _ < IVENTOY_VERSION
+          latest=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          latest=${latest#v}
+          echo "Pinned: $pinned  Upstream latest: $latest"
+          build=false
+          version=$pinned
+          if [ "$latest" != "$pinned" ] && [ "${{ github.event_name }}" != "push" ]; then
+            version=$latest; build=true
+          elif [ "${{ github.event_name }}" = "push" ] || [ "${{ inputs.force }}" = "true" ]; then
+            build=true
+          elif [ "$(date -u +%u)" = "7" ]; then
+            build=true   # weekly base-image refresh
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "Build: $build ($version)"
+
+      - name: Download and verify the official release
+        if: steps.plan.outputs.build == 'true'
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          archive="iventoy-$VERSION-linux-x86_64-free.tar.gz"
+          mkdir -p dl && cd dl
+          curl -fsSLO "https://github.com/$UPSTREAM/releases/download/v$VERSION/$archive"
+          curl -fsSLO "https://github.com/$UPSTREAM/releases/download/v$VERSION/sha256.txt"
+          sha_file=$(awk -v f="$archive" '{n=$2; sub(/^\.\//,"",n); if (n==f) print tolower($1)}' sha256.txt)
+          sha_api=$(gh api "repos/$UPSTREAM/releases/tags/v$VERSION" \
+                    --jq ".assets[] | select(.name==\"$archive\") | .digest" | sed 's/^sha256://')
+          sha_real=$(sha256sum "$archive" | cut -d' ' -f1)
+          echo "sha256.txt: $sha_file"; echo "GitHub API: $sha_api"; echo "Computed:   $sha_real"
+          [ -n "$sha_file" ] && [ "$sha_file" = "$sha_real" ] && [ "$sha_api" = "$sha_real" ] \
+            || { echo "::error::SHA-256 mismatch for $archive"; exit 1; }
+          if [ -f "../IVENTOY_VERSION" ] && read -r pv ps < ../IVENTOY_VERSION && [ "$pv" = "$VERSION" ] && [ "$ps" != "$sha_real" ]; then
+            echo "::error::Upstream archive for $VERSION changed since it was pinned ($ps -> $sha_real)"; exit 1
+          fi
+          echo "sha256=$sha_real" >> "$GITHUB_OUTPUT"
+          echo "archive=$PWD/$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Download a small bootable test ISO (Alpine, verified)
+        if: steps.plan.outputs.build == 'true'
+        id: iso
+        run: |
+          set -euo pipefail
+          base=https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64
+          f=$(curl -fsSL "$base/latest-releases.yaml" | awk '/file: alpine-virt-.*-x86_64.iso/{print $2; exit}')
+          mkdir -p iso && cd iso
+          curl -fsSLO "$base/$f" && curl -fsSLO "$base/$f.sha256"
+          sha256sum -c "$f.sha256"
+          echo "path=$PWD/$f" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          docker build --pull \
+            --build-arg IVENTOY_VERSION=${{ steps.plan.outputs.version }} \
+            --build-arg IVENTOY_SHA256=${{ steps.fetch.outputs.sha256 }} \
+            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
+            --label org.opencontainers.image.revision=${{ github.sha }} \
+            --label org.opencontainers.image.version=${{ steps.plan.outputs.version }} \
+            -t iventoy:test .
+
+      - name: Smoke test
+        if: steps.plan.outputs.build == 'true'
+        run: bash test/smoke.sh iventoy:test "${{ steps.fetch.outputs.archive }}" "${{ steps.iso.outputs.path }}"
+
+      - name: Publish
+        if: steps.plan.outputs.build == 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          img="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/iventoy"
+          for tag in latest "$VERSION"; do
+            docker tag iventoy:test "$img:$tag"
+            docker push "$img:$tag"
+          done
+
+      - name: Record the new tested version
+        if: steps.plan.outputs.build == 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          SHA: ${{ steps.fetch.outputs.sha256 }}
+        run: |
+          echo "$VERSION $SHA" > IVENTOY_VERSION
+          if ! git diff --quiet IVENTOY_VERSION; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -am "iVentoy $VERSION (tested)"
+            git push
+          fi
+
+      # GitHub disables scheduled workflows in public repos after 60 days
+      # without repository activity. Keep this one alive.
+      - name: Keep the schedule alive
+        if: github.event_name == 'schedule'
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 50 * 86400 )) ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "Keep the scheduled build active"
+            git push
+          fi

@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Downloads (once), verifies and runs the official iVentoy release.
+#
+#   IVENTOY_VERSION   ""        -> the version this image was tested with (default)
+#                     "latest"  -> newest upstream release, checked at every start
+#                     "1.0.51"  -> that exact version
+#   AUTO_START_PXE    "true"    -> start the PXE service with the saved settings
+#
+# Volumes: /config (settings, scripts, logs, download cache), /iso (ISO files).
+set -Eeuo pipefail
+
+CONFIG=/config
+ISO_DIR=/iso
+APP=/opt/iventoy
+CACHE="$CONFIG/cache"
+PIDFILE=/var/run/iventoy.pid
+REPO=ventoy/PXE
+
+log() { echo "[iventoy-docker] $*"; }
+die() { log "ERROR: $*"; exit 1; }
+
+# ---------------------------------------------------------------- version
+requested="${IVENTOY_VERSION:-}"
+expected_sha=""
+case "$requested" in
+  "" | pinned)
+    version="$IVENTOY_PINNED_VERSION"
+    expected_sha="$IVENTOY_PINNED_SHA256"
+    ;;
+  latest)
+    version=$(curl -fsSL --max-time 20 "https://api.github.com/repos/$REPO/releases/latest" \
+              | sed -n 's/.*"tag_name": *"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1) || version=""
+    if [ -z "$version" ]; then
+      log "WARNING: could not look up the latest release; using the tested version $IVENTOY_PINNED_VERSION"
+      version="$IVENTOY_PINNED_VERSION"
+      expected_sha="$IVENTOY_PINNED_SHA256"
+    fi
+    ;;
+  *)
+    version="${requested#v}"
+    ;;
+esac
+[[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || die "invalid iVentoy version '$version'"
+if [ "$version" = "$IVENTOY_PINNED_VERSION" ]; then
+  expected_sha="$IVENTOY_PINNED_SHA256"
+fi
+[ "$version" = "$IVENTOY_PINNED_VERSION" ] || \
+  log "WARNING: running iVentoy $version, which this image ($IVENTOY_PINNED_VERSION) was not tested with"
+
+archive="iventoy-$version-linux-x86_64-free.tar.gz"
+base_url="https://github.com/$REPO/releases/download/v$version"
+mkdir -p "$CACHE"
+
+# For versions other than the tested one, take the hash from the release's sha256.txt
+if [ -z "$expected_sha" ]; then
+  expected_sha=$(curl -fsSL --max-time 20 "$base_url/sha256.txt" \
+                 | awk -v f="$archive" '{n=$2; sub(/^\.\//, "", n); if (n == f) print tolower($1)}') || true
+  [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]] || die "no SHA-256 published for $archive"
+fi
+
+verify() { [ -f "$1" ] && echo "$expected_sha  $1" | sha256sum -c --status -; }
+
+# ---------------------------------------------------------------- download
+if verify "$CACHE/$archive"; then
+  log "Using cached $archive (SHA-256 verified)"
+else
+  log "Downloading $archive"
+  tmp="$CACHE/.$archive.part"
+  curl -fSL --retry 3 --max-time 600 -o "$tmp" "$base_url/$archive" || die "download failed"
+  verify "$tmp" || { rm -f "$tmp"; die "SHA-256 mismatch for $archive; not using it"; }
+  mv -f "$tmp" "$CACHE/$archive"
+  log "Downloaded and verified $archive"
+fi
+# Keep the archive in use plus the previous one
+ls -1t "$CACHE"/iventoy-*-linux-x86_64-free.tar.gz 2>/dev/null | tail -n +3 | xargs -r rm -f
+
+# ---------------------------------------------------------------- install
+# Same rules as iVentoy's own updater: release files replace old ones;
+# settings (config.dat, license), scripts in user/, logs and ISOs are kept.
+rm -rf "$APP"
+mkdir -p "$APP"
+tar -xzf "$CACHE/$archive" -C "$APP" --strip-components=1 --no-same-owner
+mkdir -p "$CONFIG/data" "$CONFIG/user" "$CONFIG/log" "$ISO_DIR"
+cp -a "$APP/data/." "$CONFIG/data/"
+cp -a --update=none "$APP/user/." "$CONFIG/user/"
+cp -a --update=none "$APP/log/." "$CONFIG/log/"
+rm -rf "$APP/data" "$APP/user" "$APP/log" "$APP/iso"
+ln -s "$CONFIG/data" "$APP/data"
+ln -s "$CONFIG/user" "$APP/user"
+ln -s "$CONFIG/log"  "$APP/log"
+ln -s "$ISO_DIR"     "$APP/iso"
+echo "$version" > "$CONFIG/.installed-version"
+log "iVentoy $(cat "$APP/version.txt" 2>/dev/null || echo "$version") installed"
+
+# ---------------------------------------------------------------- run
+cd "$APP"
+export IVENTOY_API_ALL=1
+[ "${AUTO_START_PXE,,}" = "true" ] && export IVENTOY_AUTO_RUN=1
+# Lets iVentoy start without CAP_SYS_ADMIN (see src/nosysmount.c)
+export LD_PRELOAD=/usr/local/lib/nosysmount.so
+rm -f "$PIDFILE"
+
+touch "$APP/log/log.txt"
+tail -n 0 -F "$APP/log/log.txt" &
+tail_pid=$!
+
+./lib/iventoy || die "iVentoy failed to start"
+for _ in $(seq 1 30); do
+  [ -s "$PIDFILE" ] && break
+  sleep 1
+done
+pid=$(cat "$PIDFILE" 2>/dev/null || true)
+[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || die "iVentoy did not start (no running process)"
+log "iVentoy running (PID $pid). Web UI on port 26000."
+
+stop() {
+  log "Stopping iVentoy"
+  kill -TERM "$pid" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 1
+  done
+  kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+  kill "$tail_pid" 2>/dev/null || true
+  exit 0
+}
+trap stop TERM INT
+
+while kill -0 "$pid" 2>/dev/null; do
+  sleep 5 &
+  wait $! || true
+done
+kill "$tail_pid" 2>/dev/null || true
+die "iVentoy exited unexpectedly (an in-app update also ends up here: update the container instead)"

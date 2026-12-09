@@ -101,18 +101,18 @@ For unattended Windows installs on modern Intel machines, WinPE often can't see 
 
 > **Beta, best-effort, no guarantees.** It relies on Intel's undocumented download-redirect behaviour and the internal packing of `SetupRST.exe`; either can change at any Intel release. It stages *unmodified* Intel driver files.
 
-How it works: for each Intel download **page id** you list, it resolves that page's *current* driver via Intel's `cdrdv2` content redirect, downloads `SetupRST.exe`, and extracts the `.inf/.sys/.cat` (via `7z`, twice — the driver is a zip embedded in the installer's PE). It stages those under `$WinPEDriver$\` (WinPE auto-loads anything there) and copies your `--src` content in at the archive root. If nothing changed, it does nothing.
+How it works: for each Intel generation it covers, it resolves that generation's *current* driver via Intel's `cdrdv2` content redirect, downloads `SetupRST.exe`, and extracts the `.inf/.sys/.cat` (via `7z`, twice — the driver is a zip embedded in the installer's PE). It stages those under `$WinPEDriver$\` (WinPE auto-loads anything there) and copies your `--src` content in at the archive root. If nothing changed, it does nothing.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `INJECTION_BUILD` | `false` | `true` builds the injection archive at start |
 | `INJECTION_SRC` | *(empty)* | A mounted folder of **your** injection content — `enroll.ppkg`, an `$OEM$` tree, an `autounattend.xml` fallback — copied in at the archive root. Empty = drivers-only archive |
 | `INJECTION_FILENAME` | `injection` | Output basename → `/config/injection/injection.zip`. Bind it once in iVentoy; it's replaced in place after that |
-| `INJECTION_PAGES` | `19755,19512,849936,920456` | Comma-separated Intel download page id(s); each auto-tracks its current version. The default covers **every** Intel client generation so the right driver is present regardless of machine age (see the table below). Trim it to just your generation(s) for a smaller archive |
+| `INJECTION_DRIVERS` | `true` | `true` pulls the current Intel VMD/RST storage drivers and includes them (every Intel client generation — see the table below — each auto-tracking its latest version). `false` builds from `INJECTION_SRC` only |
 | `INJECTION_SCHEDULE` | *(empty)* | Empty → build once per start. `24h`/`7d`/seconds → also rebuild on a timer |
 | `INJECTION_OUT_DIR` | `/config/injection` | Where the archive is written |
 
-Default driver coverage (one Intel download page per generation; each auto-tracks its current version):
+Driver coverage when `INJECTION_DRIVERS=true` (one Intel download page per generation; each auto-tracks its current version):
 
 | Page id | Covers | Driver |
 |---|---|---|
@@ -121,7 +121,7 @@ Default driver coverage (one Intel download page per generation; each auto-track
 | `849936` | 12th–15th Gen + Core Ultra Series 1/2 | `iaStorVD` (VMD) |
 | `920456` | Core Ultra Series 3 | `iaStorVD21` (VMD) |
 
-WinPE loads every staged driver but only the one matching the booting machine binds, so stacking all generations is safe. VMD exists only on 11th-Gen-and-newer; the 8th–11th-Gen packages are the older SATA-RAID driver, relevant only if that firmware is in RAID mode. To find another page's id, open its driver page on Intel's site — the id is the number in the URL (`…/download/<id>/…`).
+WinPE loads every staged driver but only the one matching the booting machine binds, so stacking all generations is safe. VMD exists only on 11th-Gen-and-newer; the 8th–11th-Gen packages are the older SATA-RAID driver, relevant only if that firmware is in RAID mode. (These generations are built in via `winject-build --pages`; the container always pulls the full set when drivers are enabled, so no per-model configuration is needed.)
 
 Notes:
 - The archive layout produced is `$WinPEDriver$\rst-<id>\…` (drivers) plus everything from your `INJECTION_SRC`. That matches the WinPE/`$OEM$` conventions Windows Setup expects.

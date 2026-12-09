@@ -50,7 +50,7 @@ ENV IVENTOY_PINNED_VERSION=$IVENTOY_VERSION \
     INJECTION_BUILD=false \
     INJECTION_SRC="" \
     INJECTION_FILENAME=injection \
-    INJECTION_PAGES=19755,19512,849936,920456 \
+    INJECTION_DRIVERS=true \
     INJECTION_SCHEDULE=""
 
 LABEL org.opencontainers.image.title="iVentoy (unofficial container)" \

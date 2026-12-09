@@ -26,10 +26,10 @@
 #   INJECTION_FILENAME      injection  -> output basename (-> /config/injection/<name>.zip
 #                                         unless INJECTION_OUT_DIR is set); bind it once in
 #                                         iVentoy and it is replaced in place thereafter
-#   INJECTION_PAGES    19755,19512,849936,920456  -> Intel download page id(s) for VMD/RST
-#                                         drivers, comma-separated. Default covers every Intel
-#                                         client generation (8th-9th, 10th-11th, 12th-15th +
-#                                         Core Ultra 1/2, Core Ultra 3)
+#   INJECTION_DRIVERS       true       -> pull the current Intel VMD/RST storage drivers
+#                                         from Intel and include them (covers every Intel
+#                                         client generation: 8th-9th, 10th-11th, 12th-15th +
+#                                         Core Ultra 1/2, Core Ultra 3). false = --src only
 #   INJECTION_SCHEDULE      ""         -> build once per start (default); "24h"/seconds -> timer
 #   INJECTION_OUT_DIR       ""         -> output dir (default /config/injection)
 #   INJECTION_WORK          ""         -> scratch dir (default /config/winject-work)
@@ -195,7 +195,9 @@ fi
 inject_pid=""
 build_inject_once() {
   local args=( --out "${INJECTION_OUT_DIR:-$CONFIG/injection}" --out-name "${INJECTION_FILENAME:-injection}"
-               --work "${INJECTION_WORK:-$CONFIG/winject-work}" --pages "${INJECTION_PAGES:-19755,19512,849936,920456}" )
+               --work "${INJECTION_WORK:-$CONFIG/winject-work}" )
+  local drv="${INJECTION_DRIVERS:-true}"; drv="${drv,,}"
+  [ "$drv" = "true" ] || args+=( --no-drivers )
   [ -n "${INJECTION_SRC:-}" ] && args+=( --src "$INJECTION_SRC" )
   log "injection builder: winject-build ${args[*]}"
   /usr/local/bin/winject-build "${args[@]}" 2>&1 | sed 's/^/[winject] /' \

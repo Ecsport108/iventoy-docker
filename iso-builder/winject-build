@@ -94,9 +94,14 @@ plan_drivers(){
 }
 
 # fingerprint of all inputs -> used to skip rebuilds when nothing changed.
+# (Must not end the group on a false test: set -e + pipefail would fail the $(...).)
 fingerprint(){
-  { printf '%s\n' "${PLAN[@]}"
-    [ -n "$SRC" ] && [ -d "$SRC" ] && ( cd "$SRC" && find . -type f -printf '%p %s %T@\n' 2>/dev/null | sort )
+  {
+    [ "${#PLAN[@]}" -gt 0 ] && printf '%s\n' "${PLAN[@]}"
+    if [ -n "$SRC" ] && [ -d "$SRC" ]; then
+      ( cd "$SRC" && find . -type f -printf '%p %s %T@\n' 2>/dev/null | sort )
+    fi
+    true
   } | sha256sum | cut -d' ' -f1
 }
 

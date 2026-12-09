@@ -35,7 +35,7 @@ RUN chmod 0755 /usr/local/bin/iventoy-entrypoint /usr/local/bin/winiso-build /us
 ENV IVENTOY_VERSION="" \
     AUTO_START_PXE=true \
     AUTO_UPDATE_SCHEDULE="" \
-    WINDOWS_ISO="" \
+    WINDOWS_ISO_VERSION="" \
     WINDOWS_ISO_LANG=en-us \
     CUSTOM_INJECTION=false \
     RST_DRIVERS=true

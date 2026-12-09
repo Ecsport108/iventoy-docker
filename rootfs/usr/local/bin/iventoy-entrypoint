@@ -17,7 +17,7 @@
 #                                      newer iVentoy / Windows ISO / Intel driver
 #                                      if one is available.
 #
-#   WINDOWS_ISO           ""        -> off: bring your own ISO in /iso (default).
+#   WINDOWS_ISO_VERSION           ""        -> off: bring your own ISO in /iso (default).
 #                                      "latest" -> rolling /iso/Windows11.iso.
 #                                      "26H2"   -> frozen /iso/Windows11-<ver>.iso
 #                                      (only the release Microsoft currently ships)
@@ -187,17 +187,17 @@ update_iventoy_if_newer() {
 # early schedule time just after boot) simply skips instead of colliding on the
 # shared work/output dirs. (vars inside the ( ) subshell don't leak, so no local.)
 build_iso_once() {
-  [ -n "${WINDOWS_ISO:-}" ] || return 0
+  [ -n "${WINDOWS_ISO_VERSION:-}" ] || return 0
   (
     flock -n 200 || { log "ISO build already in progress; skipping this pass"; exit 0; }
-    args=( --target "$WINDOWS_ISO" --out "$ISO_DIR" --work "$CONFIG/winiso-work" )
+    args=( --target "$WINDOWS_ISO_VERSION" --out "$ISO_DIR" --work "$CONFIG/winiso-work" )
     [ -n "${WINDOWS_ISO_LANG:-}" ] && args+=( --lang "$WINDOWS_ISO_LANG" )
-    if [ "${WINDOWS_ISO,,}" = "latest" ]; then
+    if [ "${WINDOWS_ISO_VERSION,,}" = "latest" ]; then
       # Rolling: one fixed, self-replacing file; drop its backup so only the newest remains.
       args+=( --out-name Windows11 --delete-old )
     else
       # Frozen: a version-stamped file kept alongside any others.
-      args+=( --out-name "Windows11-${WINDOWS_ISO^^}" )
+      args+=( --out-name "Windows11-${WINDOWS_ISO_VERSION^^}" )
     fi
     log "ISO builder: winiso-build ${args[*]}"
     /usr/local/bin/winiso-build "${args[@]}" 2>&1 | sed 's/^/[winiso] /' \

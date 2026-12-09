@@ -82,15 +82,15 @@ Every check is a no-op when nothing is newer, so it's safe to run often.
 
 ## Optional: Windows 11 ISO builder (beta)
 
-A convenience feature that keeps a current, **stock** Windows 11 install ISO in your `/iso` folder automatically, so you don't download it by hand. It's **off by default**; set `WINDOWS_ISO` to turn it on.
+A convenience feature that keeps a current, **stock** Windows 11 install ISO in your `/iso` folder automatically, so you don't download it by hand. It's **off by default**; set `WINDOWS_ISO_VERSION` to turn it on.
 
 > **Beta, best-effort, no guarantees.** It relies on undocumented Microsoft catalog behavior and may break at any Windows release. It produces *unmodified* Microsoft media — it doesn't touch the image, and you are responsible for your own Windows licensing.
 
 How it works: at each container start (and, optionally, on a timer) it asks Microsoft's own Windows Update catalog for the current consumer Windows 11 ESD, downloads it, verifies its SHA-256, and reconstructs a bootable ISO entirely in userspace (`wimlib-imagex` + `xorriso`) — keeping the media's own Microsoft-signed UEFI/BIOS boot files, so Secure Boot is unaffected. If the ISO it would build is already present, it does nothing.
 
-`WINDOWS_ISO` is the master switch, with three modes:
+`WINDOWS_ISO_VERSION` is the master switch, with three modes:
 
-| `WINDOWS_ISO` | Mode | Result |
+| `WINDOWS_ISO_VERSION` | Mode | Result |
 |---|---|---|
 | *(empty)* | **off** | No ISO is built — bring your own in `/iso` (default) |
 | `latest` | **rolling** | Builds the newest Windows 11 release as `/iso/Windows11.iso`, replaced in place on every new build. One file, always current, **no re-binding** in iVentoy |
@@ -98,7 +98,7 @@ How it works: at each container start (and, optionally, on a timer) it asks Micr
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `WINDOWS_ISO` | *(empty = off)* | Off / `latest` / a version like `26H2` — see above |
+| `WINDOWS_ISO_VERSION` | *(empty = off)* | Off / `latest` / a version like `26H2` — see above |
 | `WINDOWS_ISO_LANG` | `en-us` | Media language |
 
 The ISO is (re)checked on each auto-update pass — see `AUTO_UPDATE_SCHEDULE` above.

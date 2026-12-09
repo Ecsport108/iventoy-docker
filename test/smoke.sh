@@ -12,11 +12,13 @@ set -Eeuo pipefail
 
 image=$1
 name=iventoy-smoke
+net=iventoy-smoke
 work=$(mktemp -d)
 fail() { echo "SMOKE TEST FAILED: $*"; docker logs "$name" 2>&1 | tail -n 60 || true; exit 1; }
 cleanup() {
   docker stop -t 5 "$name" >/dev/null 2>&1 || true
   docker rm -f "$name" >/dev/null 2>&1 || true
+  docker network rm "$net" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -32,9 +34,11 @@ docker run --rm -v "$work/iso:/out" --entrypoint /usr/bin/xorriso "$image" \
   || { echo "SMOKE TEST FAILED: could not create the test ISO"; exit 1; }
 chmod a+rX "$work/iso/smoke.iso"
 
-# Default bridge (has outbound internet via NAT on CI) so the entrypoint can
-# fetch and verify iVentoy for real.
-docker run -d --name "$name" \
+# A user-defined bridge (NOT --internal, so it has outbound internet via NAT for
+# the entrypoint to fetch + verify iVentoy). The default bridge is unreliable for
+# host->container-IP access on GitHub-hosted runners; a user-defined one is not.
+docker network create "$net" >/dev/null
+docker run -d --name "$name" --network "$net" \
   --cap-drop ALL --security-opt no-new-privileges \
   --sysctl net.ipv4.ip_unprivileged_port_start=0 \
   -v "$work/config:/config" -v "$work/iso:/iso:ro" \

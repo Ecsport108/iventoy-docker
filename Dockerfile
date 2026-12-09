@@ -38,7 +38,6 @@ ENV IVENTOY_VERSION="" \
     WINDOWS_ISO="" \
     WINDOWS_ISO_LANG=en-us \
     CUSTOM_INJECTION=false \
-    INJECTION_FILENAME=injection \
     RST_DRIVERS=true
 
 LABEL org.opencontainers.image.title="iVentoy (unofficial container)" \

@@ -121,9 +121,8 @@ How it works: for each Intel generation it covers, it resolves that generation's
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `CUSTOM_INJECTION` | `false` | `true` builds the injection archive (on each auto-update pass) |
+| `CUSTOM_INJECTION` | `false` | `true` builds the injection archive (on each auto-update pass) → `/config/injection/injection.zip`. Bind it once in iVentoy; it's replaced in place after that |
 | `RST_DRIVERS` | `true` | `true` pulls the current Intel RST/VMD storage drivers and includes them (every Intel client generation — see the table below — each auto-tracking its latest version). `false` builds from your custom content only. Requires `CUSTOM_INJECTION=true` |
-| `INJECTION_FILENAME` | `injection` | Output basename → `/config/injection/injection.zip`. Bind it once in iVentoy; it's replaced in place after that |
 
 Driver coverage when `RST_DRIVERS=true` (one Intel download page per generation; each auto-tracks its current version):
 

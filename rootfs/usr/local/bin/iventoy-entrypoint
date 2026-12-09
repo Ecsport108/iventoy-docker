@@ -28,8 +28,8 @@
 #   RST_DRIVERS           true      -> include the current Intel RST/VMD storage
 #                                      drivers (all client generations). Requires
 #                                      CUSTOM_INJECTION=true.
-#   INJECTION_FILENAME    injection -> injection archive basename
-#   (custom injection content: drop files in /config/injection/custom/)
+#   (the archive is /config/injection/injection.zip; custom injection content:
+#    drop files in /config/injection/custom/)
 
 CONFIG=/config
 ISO_DIR=/iso
@@ -196,7 +196,7 @@ build_iso_once() {
 
 build_inject_once() {
   local on="${CUSTOM_INJECTION:-false}"; [ "${on,,}" = "true" ] || return 0
-  local args=( --out "$INJECT_OUT" --out-name "${INJECTION_FILENAME:-injection}" --work "$CONFIG/winject-work" )
+  local args=( --out "$INJECT_OUT" --out-name injection --work "$CONFIG/winject-work" )
   local drv="${RST_DRIVERS:-true}"; drv="${drv,,}"
   [ "$drv" = "true" ] || args+=( --no-drivers )
   [ -d "$INJECT_SRC" ] && args+=( --src "$INJECT_SRC" )

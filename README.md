@@ -82,47 +82,39 @@ Every check is a no-op when nothing is newer, so it's safe to run often.
 
 ## Optional: Windows 11 ISO builder (beta)
 
-A convenience feature that keeps a current, **stock** Windows 11 install ISO in your `/iso` folder automatically, so you don't download it by hand. It's **off by default**; set `WINDOWS_ISO_VERSION` to turn it on.
+A convenience feature that keeps a current, **stock** Windows 11 install ISO in your `/iso` folder automatically, so you don't download it by hand. It's **off by default**; set `WINDOWS_ISO=true` to turn it on. Microsoft's catalog only ever serves the *current* release, so there's no version to pick — just on/off, plus whether to chase newer builds.
 
 > **Beta, best-effort, no guarantees.** It relies on undocumented Microsoft catalog behavior and may break at any Windows release. It produces *unmodified* Microsoft media — it doesn't touch the image, and you are responsible for your own Windows licensing.
 
-How it works: at each container start (and, optionally, on a timer) it asks Microsoft's own Windows Update catalog for the current consumer Windows 11 ESD, downloads it, verifies its SHA-256, and reconstructs a bootable ISO entirely in userspace (`wimlib-imagex` + `xorriso`) — keeping the media's own Microsoft-signed UEFI/BIOS boot files, so Secure Boot is unaffected. If the ISO it would build is already present, it does nothing.
-
-`WINDOWS_ISO_VERSION` is the master switch, with three modes:
-
-| `WINDOWS_ISO_VERSION` | Mode | Result |
-|---|---|---|
-| *(empty)* | **off** | No ISO is built — bring your own in `/iso` (default) |
-| `latest` | **rolling** | Builds the newest Windows 11 release as `/iso/Windows11.iso`, replaced in place on every new build. One file, always current, **no re-binding** in iVentoy |
-| `26H2` (a version) | **frozen** | Builds that release once as `/iso/Windows11-26H2.iso` and keeps it. Coexists with other builds. Only the release Microsoft currently ships can be built (the catalog serves no older one) |
+How it works: it asks Microsoft's own Windows Update catalog for the current consumer Windows 11 ESD, downloads it, verifies its SHA-256, and reconstructs a bootable ISO entirely in userspace (`wimlib-imagex` + `xorriso`) — keeping the media's own Microsoft-signed UEFI/BIOS boot files, so Secure Boot is unaffected. The result is always `/iso/Windows11.iso`, replaced in place (so iVentoy never needs re-binding).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `WINDOWS_ISO_VERSION` | *(empty = off)* | Off / `latest` / a version like `26H2` — see above |
+| `WINDOWS_ISO` | `false` | `true` builds `/iso/Windows11.iso` (the current release) |
+| `WINDOWS_ISO_AUTO_UPDATE` | `true` | When `WINDOWS_ISO=true`: `true` rebuilds it as Microsoft ships newer builds; `false` keeps the one first built. Only applies when the builder is on |
 | `WINDOWS_ISO_LANG` | `en-us` | Media language |
 
-The ISO is (re)checked on each auto-update pass — see `AUTO_UPDATE_SCHEDULE` above.
+Checks run on each auto-update pass — see `AUTO_UPDATE_SCHEDULE` above. A rebuild happens only when a newer build exists (and only if `WINDOWS_ISO_AUTO_UPDATE=true`).
 
 Notes:
 - `/iso` must be mapped **read-write** for this.
 - The first build downloads a multi-GB ESD and takes a while; it runs in the background, so iVentoy starts and serves immediately.
 - Because this toolchain can't write UDF, an oversized `install.wim` is split into `install.swm` parts (<4 GiB each). Windows Setup auto-detects the split set — the installed OS is identical.
-- The ISO is (re)built only when newer, on each auto-update pass — so a nightly restart (empty schedule) already keeps `latest` fresh.
 
 ## Optional: Windows driver-injection builder (beta)
 
-For unattended Windows installs on modern Intel machines, WinPE often can't see the NVMe disk until the **Intel RST/VMD storage driver** is loaded. iVentoy's *injection* feature solves this by extracting an archive into WinPE (`X:\`) at boot. This builder assembles that archive for you: it **pulls the current Intel RST/VMD driver straight from Intel's download CDN**, extracts it in userspace, and merges it with any custom files you provide into one `.zip`. Off by default; set `CUSTOM_INJECTION=true`.
+For unattended Windows installs on modern Intel machines, WinPE often can't see the NVMe disk until the **Intel RST/VMD storage driver** is loaded. iVentoy's *injection* feature solves this by extracting an archive into WinPE (`X:\`) at boot. This builder assembles that archive for you: it **pulls the current Intel RST/VMD driver straight from Intel's download CDN**, extracts it in userspace, and merges it with any custom files you provide into one `/config/injection/injection.zip`. Off by default; set `RST_DRIVERS=true`.
 
 > **Beta, best-effort, no guarantees.** It relies on Intel's undocumented download-redirect behavior and the internal packing of `SetupRST.exe`; either can change at any Intel release. It stages *unmodified* Intel driver files.
 
-How it works: for each Intel generation it covers, it resolves that generation's *current* driver via Intel's `cdrdv2` content redirect, downloads `SetupRST.exe`, and extracts the `.inf/.sys/.cat` (via `7z`, twice — the driver is a zip embedded in the installer's PE). It stages those under `$WinPEDriver$\` (WinPE auto-loads anything there) and copies your custom content in at the archive root. If nothing changed, it does nothing.
+How it works: for each Intel generation it covers, it resolves that generation's *current* driver via Intel's `cdrdv2` content redirect, downloads `SetupRST.exe`, and extracts the `.inf/.sys/.cat` (via `7z`, twice — the driver is a zip embedded in the installer's PE). It stages those under `$WinPEDriver$\` (WinPE auto-loads anything there) and copies your custom content in at the archive root. The archive is replaced in place, so iVentoy needs no re-binding.
 
-**Custom content** goes in the appdata folder `injection/custom/` (i.e. `/config/injection/custom/` in the container). Anything there is copied into the archive root — e.g. `enroll.ppkg` under `$OEM$\$$\Setup\Scripts`, an `autounattend.xml` fallback. Leave it empty for a drivers-only archive.
+**Custom content** goes in the appdata folder `injection/custom/` (i.e. `/config/injection/custom/` in the container). Anything there is merged into the archive — e.g. `enroll.ppkg` under `$OEM$\$$\Setup\Scripts`, an `autounattend.xml` fallback. **If that folder has files, the archive is built even when `RST_DRIVERS=false`** (a custom-only archive); with `RST_DRIVERS=true` the drivers are added too.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `CUSTOM_INJECTION` | `false` | `true` builds the injection archive (on each auto-update pass) → `/config/injection/injection.zip`. Bind it once in iVentoy; it's replaced in place after that |
-| `RST_DRIVERS` | `true` | `true` pulls the current Intel RST/VMD storage drivers and includes them (every Intel client generation — see the table below — each auto-tracking its latest version). `false` builds from your custom content only. Requires `CUSTOM_INJECTION=true` |
+| `RST_DRIVERS` | `false` | `true` pulls the current Intel RST/VMD storage drivers and builds the injection archive with them (every Intel client generation — see the table below — each auto-tracking its latest version) |
+| `RST_DRIVERS_AUTO_UPDATE` | `true` | When `RST_DRIVERS=true`: `true` re-pulls newer Intel drivers when available; `false` keeps those first pulled. Only applies when drivers are on |
 
 Driver coverage when `RST_DRIVERS=true` (one Intel download page per generation; each auto-tracks its current version):
 

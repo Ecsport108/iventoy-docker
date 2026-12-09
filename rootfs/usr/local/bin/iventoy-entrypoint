@@ -14,22 +14,25 @@
 #                                      (default; pairs well with a nightly restart).
 #                                      "HHMM" (e.g. 0030) or "HH:MM" -> also check
 #                                      daily at that local time. Each check pulls a
-#                                      newer iVentoy / Windows ISO / Intel driver
-#                                      if one is available.
+#                                      newer iVentoy (and, where auto-update is on,
+#                                      Windows ISO / Intel driver) if one exists.
 #
-#   WINDOWS_ISO_VERSION           ""        -> off: bring your own ISO in /iso (default).
-#                                      "latest" -> rolling /iso/Windows11.iso.
-#                                      "26H2"   -> frozen /iso/Windows11-<ver>.iso
-#                                      (only the release Microsoft currently ships)
+#   WINDOWS_ISO           false     -> true builds a stock Windows 11 ISO as
+#                                      /iso/Windows11.iso (the release Microsoft
+#                                      currently ships)
+#   WINDOWS_ISO_AUTO_UPDATE true    -> when WINDOWS_ISO=true: true rebuilds it as
+#                                      Microsoft ships newer builds; false keeps the
+#                                      one first built
 #   WINDOWS_ISO_LANG      en-us     -> media language
 #
-#   CUSTOM_INJECTION      false     -> true builds a WinPE injection archive at
-#                                      /config/injection/<name>.zip
-#   RST_DRIVERS           true      -> include the current Intel RST/VMD storage
-#                                      drivers (all client generations). Requires
-#                                      CUSTOM_INJECTION=true.
-#   (the archive is /config/injection/injection.zip; custom injection content:
-#    drop files in /config/injection/custom/)
+#   RST_DRIVERS           false     -> true includes the current Intel RST/VMD
+#                                      storage drivers (all client generations) in a
+#                                      WinPE injection archive at
+#                                      /config/injection/injection.zip
+#   RST_DRIVERS_AUTO_UPDATE true    -> when RST_DRIVERS=true: true re-pulls newer
+#                                      Intel drivers; false keeps those first pulled
+#   (any files you drop in /config/injection/custom/ are merged into the archive;
+#    with files present the archive is built even when RST_DRIVERS=false)
 
 CONFIG=/config
 ISO_DIR=/iso
@@ -187,18 +190,16 @@ update_iventoy_if_newer() {
 # early schedule time just after boot) simply skips instead of colliding on the
 # shared work/output dirs. (vars inside the ( ) subshell don't leak, so no local.)
 build_iso_once() {
-  [ -n "${WINDOWS_ISO_VERSION:-}" ] || return 0
+  local on="${WINDOWS_ISO:-false}"; [ "${on,,}" = "true" ] || return 0
   (
     flock -n 200 || { log "ISO build already in progress; skipping this pass"; exit 0; }
-    args=( --target "$WINDOWS_ISO_VERSION" --out "$ISO_DIR" --work "$CONFIG/winiso-work" )
-    [ -n "${WINDOWS_ISO_LANG:-}" ] && args+=( --lang "$WINDOWS_ISO_LANG" )
-    if [ "${WINDOWS_ISO_VERSION,,}" = "latest" ]; then
-      # Rolling: one fixed, self-replacing file; drop its backup so only the newest remains.
-      args+=( --out-name Windows11 --delete-old )
-    else
-      # Frozen: a version-stamped file kept alongside any others.
-      args+=( --out-name "Windows11-${WINDOWS_ISO_VERSION^^}" )
+    au="${WINDOWS_ISO_AUTO_UPDATE:-true}"
+    # Frozen: keep the ISO first built; don't chase newer Windows builds.
+    if [ "${au,,}" != "true" ] && [ -f "$ISO_DIR/Windows11.iso" ]; then
+      log "Windows ISO auto-update off and Windows11.iso present; keeping it"; exit 0
     fi
+    args=( --target latest --out "$ISO_DIR" --work "$CONFIG/winiso-work" --out-name Windows11 --delete-old )
+    [ -n "${WINDOWS_ISO_LANG:-}" ] && args+=( --lang "$WINDOWS_ISO_LANG" )
     log "ISO builder: winiso-build ${args[*]}"
     /usr/local/bin/winiso-build "${args[@]}" 2>&1 | sed 's/^/[winiso] /' \
       || log "WARNING: Windows ISO build failed; leaving any existing ISO in place"
@@ -206,13 +207,21 @@ build_iso_once() {
 }
 
 build_inject_once() {
-  local on="${CUSTOM_INJECTION:-false}"; [ "${on,,}" = "true" ] || return 0
+  local drv="${RST_DRIVERS:-false}"; drv="${drv,,}"
+  local custom=no
+  [ -d "$INJECT_SRC" ] && [ -n "$(ls -A "$INJECT_SRC" 2>/dev/null)" ] && custom=yes
+  # Build the archive if drivers are wanted or there is custom content to include.
+  [ "$drv" = "true" ] || [ "$custom" = "yes" ] || return 0
   (
     flock -n 200 || { log "injection build already in progress; skipping this pass"; exit 0; }
+    au="${RST_DRIVERS_AUTO_UPDATE:-true}"
+    # Frozen drivers: keep the archive first built; don't re-pull newer Intel drivers.
+    if [ "$drv" = "true" ] && [ "${au,,}" != "true" ] && [ -f "$INJECT_OUT/injection.zip" ]; then
+      log "RST driver auto-update off and injection.zip present; keeping it"; exit 0
+    fi
     args=( --out "$INJECT_OUT" --out-name injection --work "$CONFIG/winject-work" )
-    drv="${RST_DRIVERS:-true}"
-    [ "${drv,,}" = "true" ] || args+=( --no-drivers )
-    [ -d "$INJECT_SRC" ] && args+=( --src "$INJECT_SRC" )
+    [ "$drv" = "true" ] || args+=( --no-drivers )
+    [ "$custom" = "yes" ] && args+=( --src "$INJECT_SRC" )
     log "injection builder: winject-build ${args[*]}"
     /usr/local/bin/winject-build "${args[@]}" 2>&1 | sed 's/^/[winject] /' \
       || log "WARNING: injection build failed; leaving any existing archive in place"
@@ -245,9 +254,6 @@ tail -n 0 -F "$APP/log/log.txt" &
 tail_pid=$!
 
 # Boot-time build pass (once), in the background so it never delays serving.
-if [ "${RST_DRIVERS,,}" = "true" ] && [ "${CUSTOM_INJECTION,,}" != "true" ]; then
-  log "Note: RST_DRIVERS is true but CUSTOM_INJECTION is not; no injection archive will be built"
-fi
 run_builders &
 builders_pid=$!
 

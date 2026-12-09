@@ -35,10 +35,11 @@ RUN chmod 0755 /usr/local/bin/iventoy-entrypoint /usr/local/bin/winiso-build /us
 ENV IVENTOY_VERSION="" \
     AUTO_START_PXE=true \
     AUTO_UPDATE_SCHEDULE="" \
-    WINDOWS_ISO_VERSION="" \
+    WINDOWS_ISO=false \
+    WINDOWS_ISO_AUTO_UPDATE=true \
     WINDOWS_ISO_LANG=en-us \
-    CUSTOM_INJECTION=false \
-    RST_DRIVERS=true
+    RST_DRIVERS=false \
+    RST_DRIVERS_AUTO_UPDATE=true
 
 LABEL org.opencontainers.image.title="iVentoy (unofficial container)" \
       org.opencontainers.image.description="Orchestrates the official iVentoy PXE server without privileged mode; downloads and verifies the latest official release at start. Not affiliated with iVentoy." \

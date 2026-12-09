@@ -56,8 +56,12 @@ mkdir -p "$CACHE" "$CONFIG/data" "$CONFIG/user" "$CONFIG/log" "$ISO_DIR" "$INJEC
 
 # ---------------------------------------------------------------- iVentoy fetch
 iventoy_latest() {  # echoes the newest release version, or nothing on failure
-  curl -fsSL --max-time 20 "https://api.github.com/repos/$REPO/releases/latest" \
-    | sed -n 's/.*"tag_name": *"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1
+  # Follow the github.com /releases/latest redirect to the tag, rather than the
+  # api.github.com JSON: the API is rate-limited to 60/hr per IP (which breaks
+  # on shared IPs such as CI runners), the redirect is not.
+  curl -fsSLI -o /dev/null -w '%{url_effective}' --max-time 20 \
+       "https://github.com/$REPO/releases/latest" \
+    | sed -n 's#.*/releases/tag/v\{0,1\}\([^/]*\)$#\1#p'
 }
 
 # tracking latest (vs a deliberate pin)?

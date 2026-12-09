@@ -59,6 +59,22 @@ jobs:
             git push
           fi
 
+  # Non-gating boot smoke test. Builds the wrapper and boots it with the REAL
+  # current iVentoy (fetched + SHA-256 verified by the entrypoint), then checks
+  # the web UI, every PXE service, the listening ports and the zero-capability
+  # posture. It runs independently of `build`, so a failure never blocks the
+  # :latest publish -- it is an early warning that a new iVentoy broke the
+  # wrapper, not a gate.
+  smoke:
+    if: github.event.schedule != '33 8 1 * *'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build --pull -t iventoy:smoke .
+      - name: Boot smoke test
+        run: bash test/smoke.sh iventoy:smoke
+
   # Beta builder canary. A full Windows ISO build is ~9 GB and too heavy for a
   # hosted runner, so this exercises the fragile parts cheaply (dry-run downloads
   # nothing): the pinned MS root, the live Windows Update catalog resolve, and the

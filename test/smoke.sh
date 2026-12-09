@@ -1,35 +1,33 @@
 #!/usr/bin/env bash
 # Smoke test: start the image with the same restrictions the Unraid template
-# uses (no capabilities, no-new-privileges), on an isolated Docker network, and
-# check that the web UI and every PXE service come up in ProxyNet mode.
+# uses (no capabilities, no-new-privileges) and check that the orchestrator
+# resolves + verifies the current iVentoy, boots it, and brings the web UI and
+# every PXE service up in ProxyNet mode -- then stops cleanly.
 #
-#   test/smoke.sh <image> <path-to-official-archive> <path-to-bootable-iso>
+#   test/smoke.sh <image>
 #
-# The archive is pre-seeded into the download cache because the isolated
-# network has no internet; the entrypoint still verifies its SHA-256.
+# Needs internet: the entrypoint downloads the official iVentoy release and
+# verifies its SHA-256 itself, exactly as it does in production.
 set -Eeuo pipefail
 
-image=$1 archive=$2 iso=$3
+image=$1
 name=iventoy-smoke
-net=iventoy-smoke
 work=$(mktemp -d)
 fail() { echo "SMOKE TEST FAILED: $*"; docker logs "$name" 2>&1 | tail -n 60 || true; exit 1; }
 cleanup() {
   docker stop -t 5 "$name" >/dev/null 2>&1 || true
-  docker container prune -f --filter "label=iventoy-smoke=1" >/dev/null 2>&1 || true
-  docker network rm "$net" >/dev/null 2>&1 || true
+  docker rm -f "$name" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
-mkdir -p "$work/config/cache" "$work/iso"
-cp "$archive" "$work/config/cache/"
-cp "$iso" "$work/iso/"
-# Like an Unraid share: world-writable folders, world-readable files. The
-# container has no capabilities, so it can't override stricter permissions.
+mkdir -p "$work/config" "$work/iso"
+# Like an Unraid share: world-writable folders. The container has no
+# capabilities, so it can't override stricter permissions.
 chmod -R a+rwX "$work"
 
-docker network create --internal "$net" >/dev/null
-docker run -d --name "$name" --label iventoy-smoke=1 --network "$net" \
+# Default bridge (has outbound internet via NAT on CI) so the entrypoint can
+# fetch and verify iVentoy for real.
+docker run -d --name "$name" \
   --cap-drop ALL --security-opt no-new-privileges \
   --sysctl net.ipv4.ip_unprivileged_port_start=0 \
   -v "$work/config:/config" -v "$work/iso:/iso:ro" \
@@ -38,8 +36,8 @@ docker run -d --name "$name" --label iventoy-smoke=1 --network "$net" \
 ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$name")
 api() { curl -fsS --max-time 10 -H 'Content-Type: application/json' -d "$1" "http://$ip:26000/iventoy/json"; }
 
-echo "Waiting for the web UI on $ip:26000"
-for _ in $(seq 1 60); do
+echo "Waiting for the web UI on $ip:26000 (the orchestrator downloads + verifies iVentoy first)"
+for _ in $(seq 1 90); do
   curl -fsS -o /dev/null --max-time 3 "http://$ip:26000/" && break
   [ "$(docker inspect -f '{{.State.Running}}' "$name")" = true ] || fail "container exited"
   sleep 2

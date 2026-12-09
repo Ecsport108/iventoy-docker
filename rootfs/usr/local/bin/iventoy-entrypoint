@@ -178,31 +178,41 @@ update_iventoy_if_newer() {
 }
 
 # ---------------------------------------------------------------- builders
+# Each builder holds a non-blocking lock, so a pass that fires while a previous
+# one is still running (a long build overrunning into the next trigger, or an
+# early schedule time just after boot) simply skips instead of colliding on the
+# shared work/output dirs. (vars inside the ( ) subshell don't leak, so no local.)
 build_iso_once() {
   [ -n "${WINDOWS_ISO:-}" ] || return 0
-  local args=( --target "$WINDOWS_ISO" --out "$ISO_DIR" --work "$CONFIG/winiso-work" )
-  [ -n "${WINDOWS_ISO_LANG:-}" ] && args+=( --lang "$WINDOWS_ISO_LANG" )
-  if [ "${WINDOWS_ISO,,}" = "latest" ]; then
-    # Rolling: one fixed, self-replacing file; drop its backup so only the newest remains.
-    args+=( --out-name Windows11 --delete-old )
-  else
-    # Frozen: a version-stamped file kept alongside any others.
-    args+=( --out-name "Windows11-${WINDOWS_ISO^^}" )
-  fi
-  log "ISO builder: winiso-build ${args[*]}"
-  /usr/local/bin/winiso-build "${args[@]}" 2>&1 | sed 's/^/[winiso] /' \
-    || log "WARNING: Windows ISO build failed; leaving any existing ISO in place"
+  (
+    flock -n 200 || { log "ISO build already in progress; skipping this pass"; exit 0; }
+    args=( --target "$WINDOWS_ISO" --out "$ISO_DIR" --work "$CONFIG/winiso-work" )
+    [ -n "${WINDOWS_ISO_LANG:-}" ] && args+=( --lang "$WINDOWS_ISO_LANG" )
+    if [ "${WINDOWS_ISO,,}" = "latest" ]; then
+      # Rolling: one fixed, self-replacing file; drop its backup so only the newest remains.
+      args+=( --out-name Windows11 --delete-old )
+    else
+      # Frozen: a version-stamped file kept alongside any others.
+      args+=( --out-name "Windows11-${WINDOWS_ISO^^}" )
+    fi
+    log "ISO builder: winiso-build ${args[*]}"
+    /usr/local/bin/winiso-build "${args[@]}" 2>&1 | sed 's/^/[winiso] /' \
+      || log "WARNING: Windows ISO build failed; leaving any existing ISO in place"
+  ) 200>"$CONFIG/.winiso-build.lock"
 }
 
 build_inject_once() {
   local on="${CUSTOM_INJECTION:-false}"; [ "${on,,}" = "true" ] || return 0
-  local args=( --out "$INJECT_OUT" --out-name injection --work "$CONFIG/winject-work" )
-  local drv="${RST_DRIVERS:-true}"; drv="${drv,,}"
-  [ "$drv" = "true" ] || args+=( --no-drivers )
-  [ -d "$INJECT_SRC" ] && args+=( --src "$INJECT_SRC" )
-  log "injection builder: winject-build ${args[*]}"
-  /usr/local/bin/winject-build "${args[@]}" 2>&1 | sed 's/^/[winject] /' \
-    || log "WARNING: injection build failed; leaving any existing archive in place"
+  (
+    flock -n 200 || { log "injection build already in progress; skipping this pass"; exit 0; }
+    args=( --out "$INJECT_OUT" --out-name injection --work "$CONFIG/winject-work" )
+    drv="${RST_DRIVERS:-true}"
+    [ "${drv,,}" = "true" ] || args+=( --no-drivers )
+    [ -d "$INJECT_SRC" ] && args+=( --src "$INJECT_SRC" )
+    log "injection builder: winject-build ${args[*]}"
+    /usr/local/bin/winject-build "${args[@]}" 2>&1 | sed 's/^/[winject] /' \
+      || log "WARNING: injection build failed; leaving any existing archive in place"
+  ) 200>"$CONFIG/.winject-build.lock"
 }
 
 run_builders() { build_iso_once; build_inject_once; true; }

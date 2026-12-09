@@ -6,6 +6,18 @@
 #                     "1.0.51"  -> that exact version
 #   AUTO_START_PXE    "true"    -> start the PXE service with the saved settings
 #
+# Optional Windows-ISO builder (beta QoL; off unless WINDOWS_ISO is set):
+#   WINDOWS_ISO             ""         -> disabled (default)
+#                           "latest"   -> keep the newest Windows 11 release present
+#                           "26H2"     -> pin a release (preserved once built)
+#   WINDOWS_ISO_FILENAME    ""         -> release-stamped name; set e.g. "Windows11"
+#                                         for a fixed path iVentoy never needs to re-bind
+#   WINDOWS_ISO_DELETE_OLD  "false"    -> "true" removes the builder's own superseded ISOs
+#   WINDOWS_ISO_LANG        "en-us"
+#   WINDOWS_ISO_SCHEDULE    ""         -> build once per container start (default);
+#                                         "24h"/"12h"/"7d"/seconds -> also rebuild on a timer
+#   WINDOWS_ISO_WORK        ""         -> scratch dir (default /config/winiso-work)
+#
 # Volumes: /config (settings, scripts, logs, download cache), /iso (ISO files).
 set -Eeuo pipefail
 
@@ -121,8 +133,52 @@ pid=$(cat "$PIDFILE" 2>/dev/null || true)
 [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || die "iVentoy did not start (no running process)"
 log "iVentoy running (PID $pid). Web UI on port 26000."
 
+# ------------------------------------------------ optional Windows-ISO builder
+# iVentoy is already serving; the builder runs in the background so a first-ever
+# build (a multi-GB download + reconstruction) never delays startup. A fixed
+# WINDOWS_ISO_FILENAME is replaced in place, so iVentoy serves the new build on
+# the next PXE boot with no re-binding.
+builder_pid=""
+to_seconds() { # 24h|30m|7d|3600 -> seconds (echoes nothing if unset)
+  case "$1" in
+    "")  : ;;
+    *d)  echo $(( ${1%d} * 86400 )) ;;
+    *h)  echo $(( ${1%h} * 3600 )) ;;
+    *m)  echo $(( ${1%m} * 60 )) ;;
+    *)   echo "$1" ;;
+  esac
+}
+build_iso_once() {
+  local args=( --target "$WINDOWS_ISO" --out "$ISO_DIR" --work "${WINDOWS_ISO_WORK:-$CONFIG/winiso-work}" )
+  local delold="${WINDOWS_ISO_DELETE_OLD:-false}"; delold="${delold,,}"
+  [ -n "${WINDOWS_ISO_FILENAME:-}" ] && args+=( --out-name "$WINDOWS_ISO_FILENAME" )
+  [ "$delold" = "true" ]            && args+=( --delete-old )
+  [ -n "${WINDOWS_ISO_LANG:-}" ]    && args+=( --lang "$WINDOWS_ISO_LANG" )
+  log "ISO builder: winiso-build ${args[*]}"
+  /usr/local/bin/winiso-build "${args[@]}" 2>&1 | sed 's/^/[winiso] /' \
+    || log "WARNING: Windows ISO build failed; leaving any existing ISO in place"
+}
+build_iso_loop() {
+  build_iso_once
+  local every; every=$(to_seconds "${WINDOWS_ISO_SCHEDULE:-}")
+  if [ -n "$every" ] && [ "$every" -gt 0 ] 2>/dev/null; then
+    while sleep "$every"; do log "ISO builder: scheduled rebuild check"; build_iso_once; done
+  else
+    log "ISO builder: one-shot (set WINDOWS_ISO_SCHEDULE to also rebuild on a timer; otherwise it rebuilds on each container start)"
+  fi
+}
+if [ -n "${WINDOWS_ISO:-}" ]; then
+  log "Windows ISO builder enabled (target '$WINDOWS_ISO'); building in the background"
+  build_iso_loop &
+  builder_pid=$!
+else
+  log "Windows ISO builder disabled (set WINDOWS_ISO=latest, or e.g. 26H2, to enable)"
+fi
+
 stop() {
   log "Stopping iVentoy"
+  [ -n "$builder_pid" ] && kill -TERM "$builder_pid" 2>/dev/null || true
+  pkill -TERM -f /usr/local/bin/winiso-build 2>/dev/null || true
   kill -TERM "$pid" 2>/dev/null || true
   for _ in $(seq 1 20); do
     kill -0 "$pid" 2>/dev/null || break

@@ -21,17 +21,28 @@ ARG IVENTOY_SHA256
 RUN test -n "$IVENTOY_VERSION" && test -n "$IVENTOY_SHA256"
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates curl procps \
+      wimtools cabextract xmlstarlet xorriso openssl \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=shim /src/nosysmount.so /usr/local/lib/nosysmount.so
 COPY rootfs/ /
-RUN chmod 0755 /usr/local/bin/iventoy-entrypoint
+# Optional Windows-ISO builder (beta): the reconstruction script plus the pinned
+# Microsoft Root CA 2011 it uses to verify the dynamic Windows Update catalog.
+COPY iso-builder/winiso-build /usr/local/bin/winiso-build
+COPY iso-builder/ms-root-2011.pem /usr/local/share/winiso/ms-root-2011.pem
+RUN chmod 0755 /usr/local/bin/iventoy-entrypoint /usr/local/bin/winiso-build
 
 ENV IVENTOY_PINNED_VERSION=$IVENTOY_VERSION \
     IVENTOY_PINNED_SHA256=$IVENTOY_SHA256 \
     IVENTOY_VERSION="" \
-    AUTO_START_PXE=true
+    AUTO_START_PXE=true \
+    WINDOWS_ISO="" \
+    WINDOWS_ISO_FILENAME="" \
+    WINDOWS_ISO_DELETE_OLD=false \
+    WINDOWS_ISO_LANG=en-us \
+    WINDOWS_ISO_SCHEDULE=""
 
 LABEL org.opencontainers.image.title="iVentoy (unofficial container)" \
       org.opencontainers.image.description="Runs the official iVentoy PXE server without privileged mode; downloads and verifies the official release at first start. Not affiliated with iVentoy." \

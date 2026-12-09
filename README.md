@@ -5,6 +5,8 @@ It's built and tested for **Unraid**. It should run on any Linux Docker host, bu
 
 **Not affiliated with iVentoy or its author.** iVentoy is closed-source software © longpanda.
 
+> I built this for my own use and I'm sharing it publicly in case it's useful to you. I'll maintain and support it as much as I reasonably can, but it comes with no guarantees — **use at your own discretion.**
+
 ## Why this image
 
 | | This image | Typical iVentoy images |
@@ -34,7 +36,7 @@ No other capability is needed: DHCP, proxy DHCP, TFTP, HTTP, NBD, iSCSI, SMB and
    `https://raw.githubusercontent.com/Ecsport108/iventoy-docker/main/unraid/iventoy.xml`
 2. Check the two paths:
    - **Appdata** `/mnt/user/appdata/iventoy` holds settings, scripts, logs and the download cache.
-   - **ISO folder** `/mnt/user/isos/iVentoy` (read-only). Use a folder just for iVentoy: every ISO in it appears on the boot menu.
+   - **ISO folder** `/mnt/user/isos/iVentoy`. Use a folder just for iVentoy: every ISO in it appears on the boot menu. Read-only is fine, unless you enable the [Windows ISO builder](#optional-windows-11-iso-builder-beta), which writes to it.
 3. Apply, open the web UI (port 26000) and:
    - choose the **DHCP server mode** in Configuration. On a network that already has a DHCP server you can't change, use **ProxyNet**: iVentoy then only answers PXE clients and never hands out IP addresses.
    - start the PXE service once from the main page. With **Auto-start PXE** = true, it starts on its own after that.
@@ -68,6 +70,31 @@ On Unraid, image updates arrive the usual way: Docker tab "apply update", the Au
 
 Settings (`config.dat`), a Pro license file, `user/` and logs are kept across updates. iVentoy's own release files are replaced each time, the same as its own updater does.
 
+## Optional: Windows 11 ISO builder (beta)
+
+A convenience feature that keeps a current, **stock** Windows 11 install ISO in your `/iso` folder automatically, so you don't download it by hand. It's **off by default**; set `WINDOWS_ISO` to turn it on.
+
+> **Beta, best-effort, no guarantees.** It relies on undocumented Microsoft catalog behaviour and may break at any Windows release. It produces *unmodified* Microsoft media — it doesn't touch the image, and you are responsible for your own Windows licensing.
+
+How it works: at each container start (and, optionally, on a timer) it asks Microsoft's own Windows Update catalog for the current consumer Windows 11 ESD, downloads it, verifies its SHA-256, and reconstructs a bootable ISO entirely in userspace (`wimlib-imagex` + `xorriso`) — keeping the media's own Microsoft-signed UEFI/BIOS boot files, so Secure Boot is unaffected. If the ISO it would build is already present, it does nothing.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `WINDOWS_ISO` | *(empty = off)* | `latest` keeps the newest release present; a pin like `26H2` is built once and then preserved |
+| `WINDOWS_ISO_FILENAME` | *(empty)* | Fixed output name (no extension), e.g. `Windows11`. The file is replaced in place, so **iVentoy needs no re-binding** when a new build lands. Empty → a release-stamped name |
+| `WINDOWS_ISO_DELETE_OLD` | `false` | `true` removes the builder's *own* superseded ISOs (never a hand-placed one). With a fixed name, this leaves exactly one Windows ISO |
+| `WINDOWS_ISO_LANG` | `en-us` | Media language |
+| `WINDOWS_ISO_SCHEDULE` | *(empty)* | Empty → build once per container start. `24h`/`12h`/`7d`/seconds → also rebuild on a timer |
+| `WINDOWS_ISO_WORK` | `/config/winiso-work` | Scratch dir. Needs ~16 GB free *during* a build; emptied afterward |
+
+**"Always newest" recipe:** `WINDOWS_ISO=latest`, `WINDOWS_ISO_FILENAME=Windows11`, `WINDOWS_ISO_DELETE_OLD=true` → your `/iso` always holds one file, `Windows11.iso`, tracking the latest build, with nothing to change in iVentoy.
+
+Notes:
+- `/iso` must be mapped **read-write** for this.
+- The first build downloads a multi-GB ESD and takes a while; it runs in the background, so iVentoy starts and serves immediately.
+- Because this toolchain can't write UDF, an oversized `install.wim` is split into `install.swm` parts (<4 GiB each). Windows Setup auto-detects the split set — the installed OS is identical.
+- The builder only runs at container start (plus any timer), so a nightly container restart already keeps `latest` fresh.
+
 ## Volumes
 
 | Container path | Contents |
@@ -76,7 +103,7 @@ Settings (`config.dat`), a Pro license file, `user/` and logs are kept across up
 | `/config/user` | Auto-install scripts, injection archives, `tftproot` |
 | `/config/log` | iVentoy logs (also streamed to the container log) |
 | `/config/cache` | The verified official archive(s) |
-| `/iso` | ISO files (read-only is fine) |
+| `/iso` | ISO files (read-only is fine, unless the Windows ISO builder is enabled) |
 
 **Permissions.** iVentoy runs as root in the container but with **no capabilities**, so it can't bypass file permissions:
 - the appdata folder must be writable by root or by everyone. On Unraid, letting Docker create it (the default) is enough.

@@ -5,7 +5,8 @@ name: build
 # On push: rebuild the current version (Dockerfile or script changes).
 on:
   schedule:
-    - cron: "23 7 * * *"
+    - cron: "23 7 * * *"     # daily: iVentoy new-release check
+    - cron: "33 8 1 * *"     # monthly: Windows-ISO builder canary (dry-run)
   workflow_dispatch:
     inputs:
       force:
@@ -29,6 +30,8 @@ env:
 
 jobs:
   build:
+    # The monthly cron is only for the Windows-ISO canary below; don't rebuild iVentoy then.
+    if: github.event.schedule != '33 8 1 * *'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -146,3 +149,39 @@ jobs:
             git commit --allow-empty -m "Keep the scheduled build active"
             git push
           fi
+
+  # Beta Windows-ISO builder canary. A full build is ~9 GB and too heavy for a
+  # hosted runner, so this exercises the fragile part cheaply: the pinned MS root,
+  # the live Windows Update catalog fetch, parsing and the rebuild decision
+  # (--dry-run downloads nothing). Runs on push, manual dispatch and monthly.
+  winiso-canary:
+    if: github.event_name != 'schedule' || github.event.schedule == '33 8 1 * *'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install builder dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            wimtools cabextract xmlstarlet xorriso openssl curl
+
+      - name: Verify the pinned Microsoft Root CA 2011
+        run: |
+          set -euo pipefail
+          pin=847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61
+          fp=$(openssl x509 -in iso-builder/ms-root-2011.pem -noout -fingerprint -sha256 \
+               | sed -E 's/.*=//; s/://g' | tr 'A-F' 'a-f')
+          echo "pin: $pin"; echo "got: $fp"
+          [ "$fp" = "$pin" ] || { echo "::error::ms-root-2011.pem does not match the pinned fingerprint"; exit 1; }
+
+      - name: Dry-run the Windows 11 catalog resolve
+        run: |
+          set -euo pipefail
+          bash iso-builder/winiso-build \
+            --target latest --out "$RUNNER_TEMP/out" --work "$RUNNER_TEMP/work" \
+            --ms-root iso-builder/ms-root-2011.pem --dry-run 2>&1 | tee "$RUNNER_TEMP/dry.log"
+          grep -q "endpoint verified via Microsoft Root CA 2011" "$RUNNER_TEMP/dry.log" \
+            || { echo "::error::dynamic catalog not verified (fell back to the static fwlink?)"; exit 1; }
+          grep -q "dry-run: would build" "$RUNNER_TEMP/dry.log" \
+            || { echo "::error::builder did not resolve a Windows 11 build to make"; exit 1; }

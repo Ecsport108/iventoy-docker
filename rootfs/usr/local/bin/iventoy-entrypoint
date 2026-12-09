@@ -1,38 +1,35 @@
 #!/usr/bin/env bash
-# Downloads (once), verifies and runs the official iVentoy release.
+# iVentoy-docker entrypoint -- a thin orchestrator.
 #
-#   IVENTOY_VERSION   ""        -> the version this image was tested with (default)
-#                     "latest"  -> newest upstream release, checked at every start
-#                     "1.0.51"  -> that exact version
-#   AUTO_START_PXE    "true"    -> start the PXE service with the saved settings
+# It keeps the newest iVentoy, and (optionally) a current Windows 11 ISO and the
+# current Intel storage drivers, present and bootable on Unraid. Every component
+# is downloaded from its official source and verified by SHA-256; nothing is
+# modified. The image itself contains no iVentoy and no Windows media.
 #
-# Optional Windows-ISO builder (beta QoL; off unless WINDOWS_ISO is set):
-#   WINDOWS_ISO             ""         -> disabled: bring your own ISO in /iso (default)
-#                           "latest"   -> rolling: build the newest Windows 11 release as
-#                                         /iso/Windows11.iso, replaced in place each time
-#                           "26H2"     -> frozen: build that release as
-#                                         /iso/Windows11-<ver>.iso and keep it (coexists
-#                                         with other builds; only the current catalog
-#                                         release can be built)
-#   WINDOWS_ISO_LANG        "en-us"    -> media language
-#   WINDOWS_ISO_SCHEDULE    ""         -> build once per container start (default);
-#                                         "24h"/"12h"/"7d"/seconds -> also rebuild on a timer
+# Environment:
+#   IVENTOY_VERSION       ""        -> run the newest iVentoy release (default);
+#                                      or a version such as 1.0.52 to pin / roll back
+#   AUTO_START_PXE        true      -> start the PXE service automatically
+#   AUTO_UPDATE_SCHEDULE  ""        -> check for updates once at container start
+#                                      (default; pairs well with a nightly restart).
+#                                      "HHMM" (e.g. 0030) or "HH:MM" -> also check
+#                                      daily at that local time. Each check pulls a
+#                                      newer iVentoy / Windows ISO / Intel driver
+#                                      if one is available.
 #
-# Optional injection-archive builder (beta; off unless INJECTION_BUILD=true):
-#   INJECTION_BUILD         false      -> true builds a WinPE injection .zip at start
-#   INJECTION_SRC           ""         -> a mounted folder of YOUR injection content
-#                                         (enroll.ppkg, $OEM$, autounattend fallback),
-#                                         copied into the archive root. Empty = drivers only
-#   INJECTION_FILENAME      injection  -> output basename (-> /config/injection/<name>.zip);
-#                                         bind it once in iVentoy and it is replaced in place
-#   INJECTION_DRIVERS       true       -> pull the current Intel VMD/RST storage drivers
-#                                         from Intel and include them (covers every Intel
-#                                         client generation: 8th-9th, 10th-11th, 12th-15th +
-#                                         Core Ultra 1/2, Core Ultra 3). false = --src only
-#   INJECTION_SCHEDULE      ""         -> build once per start (default); "24h"/seconds -> timer
+#   WINDOWS_ISO           ""        -> off: bring your own ISO in /iso (default).
+#                                      "latest" -> rolling /iso/Windows11.iso.
+#                                      "26H2"   -> frozen /iso/Windows11-<ver>.iso
+#                                      (only the release Microsoft currently ships)
+#   WINDOWS_ISO_LANG      en-us     -> media language
 #
-# Volumes: /config (settings, scripts, logs, download cache), /iso (ISO files).
-set -Eeuo pipefail
+#   CUSTOM_INJECTION      false     -> true builds a WinPE injection archive at
+#                                      /config/injection/<name>.zip
+#   RST_DRIVERS           true      -> include the current Intel RST/VMD storage
+#                                      drivers (all client generations). Requires
+#                                      CUSTOM_INJECTION=true.
+#   INJECTION_FILENAME    injection -> injection archive basename
+#   (custom injection content: drop files in /config/injection/custom/)
 
 CONFIG=/config
 ISO_DIR=/iso
@@ -40,8 +37,12 @@ APP=/opt/iventoy
 CACHE="$CONFIG/cache"
 PIDFILE=/var/run/iventoy.pid
 REPO=ventoy/PXE
+INJECT_OUT="$CONFIG/injection"
+INJECT_SRC="$CONFIG/injection/custom"
 
-log() { echo "[iventoy-docker] $*"; }
+# Logs go to stderr so they never pollute a value captured with $(...).
+# Docker captures stdout and stderr alike, so the container log is unaffected.
+log() { echo "[iventoy-docker] $*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
 # With every capability dropped, root in the container can't override file
@@ -51,117 +52,134 @@ if ! (: > "$probe") 2>/dev/null; then
   die "$CONFIG is not writable. The container runs with no capabilities, so root inside it can't bypass file permissions. Make the host folder writable (on Unraid, let Docker create it, or: chmod 777 <folder>), then restart."
 fi
 rm -f "$probe"
+mkdir -p "$CACHE" "$CONFIG/data" "$CONFIG/user" "$CONFIG/log" "$ISO_DIR" "$INJECT_SRC"
 
-# ---------------------------------------------------------------- version
-requested="${IVENTOY_VERSION:-}"
-expected_sha=""
-case "$requested" in
-  "" | pinned)
-    version="$IVENTOY_PINNED_VERSION"
-    expected_sha="$IVENTOY_PINNED_SHA256"
-    ;;
-  latest)
-    version=$(curl -fsSL --max-time 20 "https://api.github.com/repos/$REPO/releases/latest" \
-              | sed -n 's/.*"tag_name": *"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1) || version=""
-    if [ -z "$version" ]; then
-      log "WARNING: could not look up the latest release; using the tested version $IVENTOY_PINNED_VERSION"
-      version="$IVENTOY_PINNED_VERSION"
-      expected_sha="$IVENTOY_PINNED_SHA256"
-    fi
-    ;;
-  *)
-    version="${requested#v}"
-    ;;
-esac
-[[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || die "invalid iVentoy version '$version'"
-if [ "$version" = "$IVENTOY_PINNED_VERSION" ]; then
-  expected_sha="$IVENTOY_PINNED_SHA256"
-fi
-[ "$version" = "$IVENTOY_PINNED_VERSION" ] || \
-  log "WARNING: running iVentoy $version, which this image ($IVENTOY_PINNED_VERSION) was not tested with"
+# ---------------------------------------------------------------- iVentoy fetch
+iventoy_latest() {  # echoes the newest release version, or nothing on failure
+  curl -fsSL --max-time 20 "https://api.github.com/repos/$REPO/releases/latest" \
+    | sed -n 's/.*"tag_name": *"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1
+}
 
-archive="iventoy-$version-linux-x86_64-free.tar.gz"
-base_url="https://github.com/$REPO/releases/download/v$version"
-mkdir -p "$CACHE"
+# tracking latest (vs a deliberate pin)?
+tracking_latest() { case "${IVENTOY_VERSION:-}" in ""|latest) return 0;; *) return 1;; esac; }
 
-# For versions other than the tested one, take the hash from the release's sha256.txt
-if [ -z "$expected_sha" ]; then
-  expected_sha=$(curl -fsSL --max-time 20 "$base_url/sha256.txt" \
-                 | awk -v f="$archive" '{n=$2; sub(/^\.\//, "", n); if (n == f) print tolower($1)}') || true
-  [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]] || die "no SHA-256 published for $archive"
-fi
-
-verify() { [ -f "$1" ] && echo "$expected_sha  $1" | sha256sum -c --status -; }
-
-# ---------------------------------------------------------------- download
-if verify "$CACHE/$archive"; then
-  log "Using cached $archive (SHA-256 verified)"
-else
-  log "Downloading $archive"
-  tmp="$CACHE/.$archive.part"
-  curl -fSL --retry 3 --max-time 600 -o "$tmp" "$base_url/$archive" || die "download failed"
-  verify "$tmp" || { rm -f "$tmp"; die "SHA-256 mismatch for $archive; not using it"; }
-  mv -f "$tmp" "$CACHE/$archive"
-  log "Downloaded and verified $archive"
-fi
-# Keep the archive in use plus the previous one
-ls -1t "$CACHE"/iventoy-*-linux-x86_64-free.tar.gz 2>/dev/null | tail -n +3 | xargs -r rm -f
-
-# ---------------------------------------------------------------- install
-# Same rules as iVentoy's own updater: release files replace old ones;
-# settings (config.dat, license), scripts in user/, logs and ISOs are kept.
-rm -rf "$APP"
-mkdir -p "$APP"
-tar -xzf "$CACHE/$archive" -C "$APP" --strip-components=1 --no-same-owner
-mkdir -p "$CONFIG/data" "$CONFIG/user" "$CONFIG/log" "$ISO_DIR"
-cp -a "$APP/data/." "$CONFIG/data/"
-cp -a --update=none "$APP/user/." "$CONFIG/user/"
-cp -a --update=none "$APP/log/." "$CONFIG/log/"
-rm -rf "$APP/data" "$APP/user" "$APP/log" "$APP/iso"
-ln -s "$CONFIG/data" "$APP/data"
-ln -s "$CONFIG/user" "$APP/user"
-ln -s "$CONFIG/log"  "$APP/log"
-ln -s "$ISO_DIR"     "$APP/iso"
-echo "$version" > "$CONFIG/.installed-version"
-log "iVentoy $(cat "$APP/version.txt" 2>/dev/null || echo "$version") installed"
-
-# ---------------------------------------------------------------- run
-cd "$APP"
-export IVENTOY_API_ALL=1
-[ "${AUTO_START_PXE,,}" = "true" ] && export IVENTOY_AUTO_RUN=1
-# Lets iVentoy start without CAP_SYS_ADMIN (see src/nosysmount.c)
-export LD_PRELOAD=/usr/local/lib/nosysmount.so
-rm -f "$PIDFILE"
-
-touch "$APP/log/log.txt"
-tail -n 0 -F "$APP/log/log.txt" &
-tail_pid=$!
-
-./lib/iventoy || die "iVentoy failed to start"
-for _ in $(seq 1 30); do
-  [ -s "$PIDFILE" ] && break
-  sleep 1
-done
-pid=$(cat "$PIDFILE" 2>/dev/null || true)
-[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || die "iVentoy did not start (no running process)"
-log "iVentoy running (PID $pid). Web UI on port 26000."
-
-# ------------------------------------------------ optional Windows-ISO builder
-# iVentoy is already serving; the builder runs in the background so a first-ever
-# build (a multi-GB download + reconstruction) never delays startup. The ISO name
-# is stable (Windows11.iso when rolling, Windows11-<ver>.iso when frozen), so
-# iVentoy serves the new build on the next PXE boot with no re-binding.
-builder_pid=""
-to_seconds() { # 24h|30m|7d|3600 -> seconds (echoes nothing if unset)
-  case "$1" in
-    "")  : ;;
-    *d)  echo $(( ${1%d} * 86400 )) ;;
-    *h)  echo $(( ${1%h} * 3600 )) ;;
-    *m)  echo $(( ${1%m} * 60 )) ;;
-    *)   echo "$1" ;;
+resolve_version() {  # echoes the version we should run (newest, or the pin)
+  local req="${IVENTOY_VERSION:-}"
+  case "$req" in
+    ""|latest) iventoy_latest;;
+    *)         echo "${req#v}";;
   esac
 }
+
+prune_cache() { ls -1t "$CACHE"/iventoy-*-linux-x86_64-free.tar.gz 2>/dev/null | tail -n +3 | xargs -r rm -f; }
+
+# fetch_verify VERSION -> downloads+verifies that archive into the cache and
+# echoes its path; non-zero (and nothing on stdout) if it can't.
+fetch_verify() {
+  local version="$1"
+  [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { log "invalid iVentoy version '$version'"; return 1; }
+  local archive="iventoy-$version-linux-x86_64-free.tar.gz"
+  local base="https://github.com/$REPO/releases/download/v$version"
+  local sha
+  sha=$(curl -fsSL --max-time 20 "$base/sha256.txt" \
+        | awk -v f="$archive" '{n=$2; sub(/^\.\//,"",n); if (n==f) print tolower($1)}')
+  [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { log "no SHA-256 published for $archive"; return 1; }
+  if [ -f "$CACHE/$archive" ] && echo "$sha  $CACHE/$archive" | sha256sum -c --status -; then
+    echo "$CACHE/$archive"; return 0
+  fi
+  local tmp="$CACHE/.$archive.part"
+  curl -fSL --retry 3 --max-time 600 -o "$tmp" "$base/$archive" \
+    || { rm -f "$tmp"; log "download failed for $archive"; return 1; }
+  echo "$sha  $tmp" | sha256sum -c --status - \
+    || { rm -f "$tmp"; log "SHA-256 mismatch for $archive; not using it"; return 1; }
+  mv -f "$tmp" "$CACHE/$archive"
+  echo "$CACHE/$archive"
+}
+
+# install_iventoy VERSION ARCHIVE -> extract into /opt/iventoy, keep persistent
+# state (config.dat, license, user/ scripts, logs, ISOs) via symlinks into /config.
+install_iventoy() {
+  local version="$1" archive="$2"
+  rm -rf "$APP"; mkdir -p "$APP"
+  tar -xzf "$archive" -C "$APP" --strip-components=1 --no-same-owner
+  cp -a "$APP/data/." "$CONFIG/data/"
+  cp -a --update=none "$APP/user/." "$CONFIG/user/"
+  cp -a --update=none "$APP/log/." "$CONFIG/log/"
+  rm -rf "$APP/data" "$APP/user" "$APP/log" "$APP/iso"
+  ln -s "$CONFIG/data" "$APP/data"
+  ln -s "$CONFIG/user" "$APP/user"
+  ln -s "$CONFIG/log"  "$APP/log"
+  ln -s "$ISO_DIR"     "$APP/iso"
+  echo "$version" > "$CONFIG/.installed-version"
+  prune_cache
+  log "iVentoy $(cat "$APP/version.txt" 2>/dev/null || echo "$version") installed"
+}
+
+pid=""
+launch_iventoy() {
+  cd "$APP"
+  export IVENTOY_API_ALL=1
+  [ "${AUTO_START_PXE,,}" = "true" ] && export IVENTOY_AUTO_RUN=1
+  # Lets iVentoy start without CAP_SYS_ADMIN (see src/nosysmount.c)
+  export LD_PRELOAD=/usr/local/lib/nosysmount.so
+  rm -f "$PIDFILE"
+  ./lib/iventoy || die "iVentoy failed to start"
+  local i
+  for i in $(seq 1 30); do [ -s "$PIDFILE" ] && break; sleep 1; done
+  pid=$(cat "$PIDFILE" 2>/dev/null || true)
+  { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; } || die "iVentoy did not start (no running process)"
+  log "iVentoy running (PID $pid). Web UI on port 26000."
+}
+
+stop_iventoy() {
+  [ -n "$pid" ] || return 0
+  kill -TERM "$pid" 2>/dev/null || true
+  local i
+  for i in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+  kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+  pid=""
+}
+
+# Boot: install + launch the newest (or pinned) iVentoy. Falls back to a cached
+# copy if the network is unreachable.
+boot_iventoy() {
+  local v archive
+  v=$(resolve_version)
+  if [ -n "$v" ] && archive=$(fetch_verify "$v"); then
+    install_iventoy "$v" "$archive"; launch_iventoy; return
+  fi
+  local inst cached=""
+  inst=$(cat "$CONFIG/.installed-version" 2>/dev/null || true)
+  if [ -n "$inst" ] && [ -f "$CACHE/iventoy-$inst-linux-x86_64-free.tar.gz" ]; then
+    cached="$CACHE/iventoy-$inst-linux-x86_64-free.tar.gz"; v="$inst"
+  else
+    cached=$(ls -1t "$CACHE"/iventoy-*-linux-x86_64-free.tar.gz 2>/dev/null | head -n1 || true)
+    [ -n "$cached" ] && v=$(basename "$cached" | sed -E 's/^iventoy-(.*)-linux-x86_64-free\.tar\.gz$/\1/')
+  fi
+  { [ -n "$cached" ] && [ -f "$cached" ]; } || die "could not fetch iVentoy and no cached copy to fall back to"
+  log "WARNING: could not fetch a current iVentoy; using cached $v"
+  install_iventoy "$v" "$cached"; launch_iventoy
+}
+
+# Scheduled: upgrade iVentoy in place when a newer release exists (only when
+# tracking latest; a pinned version is left alone).
+update_iventoy_if_newer() {
+  tracking_latest || return 0
+  local newest installed archive
+  newest=$(resolve_version)
+  [ -n "$newest" ] || { log "iVentoy update check: GitHub unreachable; skipping"; return 0; }
+  installed=$(cat "$CONFIG/.installed-version" 2>/dev/null || true)
+  [ "$newest" != "$installed" ] || return 0
+  log "iVentoy update available: ${installed:-none} -> $newest"
+  archive=$(fetch_verify "$newest") || { log "iVentoy update: fetch/verify failed; keeping ${installed:-current}"; return 0; }
+  stop_iventoy
+  install_iventoy "$newest" "$archive"
+  launch_iventoy
+}
+
+# ---------------------------------------------------------------- builders
 build_iso_once() {
+  [ -n "${WINDOWS_ISO:-}" ] || return 0
   local args=( --target "$WINDOWS_ISO" --out "$ISO_DIR" --work "$CONFIG/winiso-work" )
   [ -n "${WINDOWS_ISO_LANG:-}" ] && args+=( --lang "$WINDOWS_ISO_LANG" )
   if [ "${WINDOWS_ISO,,}" = "latest" ]; then
@@ -175,73 +193,83 @@ build_iso_once() {
   /usr/local/bin/winiso-build "${args[@]}" 2>&1 | sed 's/^/[winiso] /' \
     || log "WARNING: Windows ISO build failed; leaving any existing ISO in place"
 }
-build_iso_loop() {
-  build_iso_once
-  local every; every=$(to_seconds "${WINDOWS_ISO_SCHEDULE:-}")
-  if [ -n "$every" ] && [ "$every" -gt 0 ] 2>/dev/null; then
-    while sleep "$every"; do log "ISO builder: scheduled rebuild check"; build_iso_once; done
-  else
-    log "ISO builder: one-shot (set WINDOWS_ISO_SCHEDULE to also rebuild on a timer; otherwise it rebuilds on each container start)"
-  fi
-}
-if [ -n "${WINDOWS_ISO:-}" ]; then
-  log "Windows ISO builder enabled (target '$WINDOWS_ISO'); building in the background"
-  build_iso_loop &
-  builder_pid=$!
-else
-  log "Windows ISO builder disabled (set WINDOWS_ISO=latest, or e.g. 26H2, to enable)"
-fi
 
-# ------------------------------------------------ optional injection-archive builder
-inject_pid=""
 build_inject_once() {
-  local args=( --out "$CONFIG/injection" --out-name "${INJECTION_FILENAME:-injection}"
-               --work "$CONFIG/winject-work" )
-  local drv="${INJECTION_DRIVERS:-true}"; drv="${drv,,}"
+  local on="${CUSTOM_INJECTION:-false}"; [ "${on,,}" = "true" ] || return 0
+  local args=( --out "$INJECT_OUT" --out-name "${INJECTION_FILENAME:-injection}" --work "$CONFIG/winject-work" )
+  local drv="${RST_DRIVERS:-true}"; drv="${drv,,}"
   [ "$drv" = "true" ] || args+=( --no-drivers )
-  [ -n "${INJECTION_SRC:-}" ] && args+=( --src "$INJECTION_SRC" )
+  [ -d "$INJECT_SRC" ] && args+=( --src "$INJECT_SRC" )
   log "injection builder: winject-build ${args[*]}"
   /usr/local/bin/winject-build "${args[@]}" 2>&1 | sed 's/^/[winject] /' \
     || log "WARNING: injection build failed; leaving any existing archive in place"
 }
-build_inject_loop() {
-  build_inject_once
-  local every; every=$(to_seconds "${INJECTION_SCHEDULE:-}")
-  if [ -n "$every" ] && [ "$every" -gt 0 ] 2>/dev/null; then
-    while sleep "$every"; do log "injection builder: scheduled rebuild check"; build_inject_once; done
-  else
-    log "injection builder: one-shot (set INJECTION_SCHEDULE to also rebuild on a timer)"
-  fi
+
+run_builders() { build_iso_once; build_inject_once; true; }
+
+# ---------------------------------------------------------------- schedule
+parse_schedule() {  # echoes HHMM (4 digits) for a valid time, else nothing
+  local s="${1//:/}"
+  [ -n "$s" ] || return 0
+  if [[ "$s" =~ ^([01][0-9]|2[0-3])[0-5][0-9]$ ]]; then echo "$s"
+  else log "WARNING: AUTO_UPDATE_SCHEDULE='$1' is not HHMM (e.g. 0030); checking at container start only"; fi
 }
-inj_enabled="${INJECTION_BUILD:-false}"; inj_enabled="${inj_enabled,,}"
-if [ "$inj_enabled" = "true" ]; then
-  log "Injection builder enabled; building in the background"
-  build_inject_loop &
-  inject_pid=$!
+next_occurrence() {  # echoes the epoch of the next HH:MM in local time
+  local hh="${1:0:2}" mm="${1:2:2}" t now
+  t=$(date -d "today $hh:$mm" +%s 2>/dev/null) || t=""
+  [ -n "$t" ] || { echo $(( $(date +%s) + 86400 )); return; }
+  now=$(date +%s)
+  [ "$t" -le "$now" ] && t=$(date -d "tomorrow $hh:$mm" +%s)
+  echo "$t"
+}
+
+# ---------------------------------------------------------------- main
+boot_iventoy
+
+touch "$APP/log/log.txt"
+tail -n 0 -F "$APP/log/log.txt" &
+tail_pid=$!
+
+# Boot-time build pass (once), in the background so it never delays serving.
+if [ "${RST_DRIVERS,,}" = "true" ] && [ "${CUSTOM_INJECTION,,}" != "true" ]; then
+  log "Note: RST_DRIVERS is true but CUSTOM_INJECTION is not; no injection archive will be built"
+fi
+run_builders &
+builders_pid=$!
+
+sched=$(parse_schedule "${AUTO_UPDATE_SCHEDULE:-}")
+next_epoch=""
+if [ -n "$sched" ]; then
+  next_epoch=$(next_occurrence "$sched")
+  log "Auto-update: at container start, and daily at ${sched:0:2}:${sched:2:2} local (next $(date -d "@$next_epoch" '+%Y-%m-%d %H:%M' 2>/dev/null))"
 else
-  log "Injection builder disabled (set INJECTION_BUILD=true to enable)"
+  log "Auto-update: at container start only (set AUTO_UPDATE_SCHEDULE=HHMM for a daily check too)"
 fi
 
 stop() {
   log "Stopping iVentoy"
-  [ -n "$builder_pid" ] && kill -TERM "$builder_pid" 2>/dev/null || true
-  [ -n "$inject_pid" ] && kill -TERM "$inject_pid" 2>/dev/null || true
+  [ -n "${builders_pid:-}" ] && kill -TERM "$builders_pid" 2>/dev/null || true
   pkill -TERM -f /usr/local/bin/winiso-build 2>/dev/null || true
   pkill -TERM -f /usr/local/bin/winject-build 2>/dev/null || true
-  kill -TERM "$pid" 2>/dev/null || true
-  for _ in $(seq 1 20); do
-    kill -0 "$pid" 2>/dev/null || break
-    sleep 1
-  done
-  kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+  stop_iventoy
   kill "$tail_pid" 2>/dev/null || true
   exit 0
 }
 trap stop TERM INT
 
-while kill -0 "$pid" 2>/dev/null; do
-  sleep 5 &
-  wait $! || true
+while true; do
+  if ! kill -0 "$pid" 2>/dev/null; then
+    kill "$tail_pid" 2>/dev/null || true
+    die "iVentoy exited unexpectedly (an in-app update also ends up here: let this orchestrator update it instead)"
+  fi
+  if [ -n "$next_epoch" ] && [ "$(date +%s)" -ge "$next_epoch" ]; then
+    log "scheduled auto-update check"
+    update_iventoy_if_newer
+    run_builders &
+    builders_pid=$!
+    next_epoch=$(next_occurrence "$sched")
+    log "next auto-update: $(date -d "@$next_epoch" '+%Y-%m-%d %H:%M' 2>/dev/null)"
+  fi
+  sleep 30 &
+  wait $! 2>/dev/null || true
 done
-kill "$tail_pid" 2>/dev/null || true
-die "iVentoy exited unexpectedly (an in-app update also ends up here: update the container instead)"

@@ -14,8 +14,8 @@ It's built and tested for **Unraid**. It should run on any Linux Docker host, bu
 | Privileged mode | **No** | Required |
 | Capabilities | **All dropped**, except `NET_BIND_SERVICE` with host networking (none at all with a dedicated IP) | All |
 | `no-new-privileges` | Yes | No |
-| iVentoy binaries in the image | **None.** The official archive is downloaded at first start and its SHA-256 verified | Bundled |
-| Updates | A new image only after the new iVentoy version passes an automated test | Untested, or stalled |
+| iVentoy binaries in the image | **None.** The official archive is downloaded at start and its SHA-256 verified | Bundled |
+| Updates | The container keeps the newest iVentoy (and, optionally, a current Windows ISO and Intel drivers) pulled and verified automatically | Manual, or stalled |
 
 ### How it avoids privileged mode
 
@@ -56,19 +56,29 @@ The container then runs with **no capabilities at all**. iVentoy must be on the 
 
 ## Versions and updates
 
+This image is a thin **orchestrator**: it contains no iVentoy. At start it resolves the newest iVentoy release, downloads the official archive and verifies its **SHA-256** before running it unmodified.
+
 | `IVENTOY_VERSION` | Behaviour |
 |---|---|
-| *(empty, recommended)* | The version this image was tested with |
-| `latest` | The newest upstream release, checked at every start (untested) |
-| `1.0.51` | That exact version (pin or roll back) |
+| *(empty, recommended)* | Run the **newest** iVentoy release, re-checked on every update pass |
+| `1.0.52` | Pin that exact version (hold back or roll back; not auto-updated) |
 
-Every day, GitHub Actions checks for a new iVentoy release. If there is one, it downloads and verifies the release, builds the image, and runs a [smoke test](test/smoke.sh) with the same restrictions as the template. Only if the test passes does it publish `:latest` and `:<version>`. The base image is rebuilt weekly for security patches.
+Updates (iVentoy, and the optional Windows ISO / Intel drivers below) are pulled by the container itself on the schedule you set — see `AUTO_UPDATE_SCHEDULE`. A newer iVentoy is swapped in place, hash-verified, with a brief PXE restart. The container image on `ghcr.io` only carries the wrapper (entrypoint + builders), so you update it rarely, the usual Unraid way (Docker tab "apply update", the Auto Update plugin, or Appdata Backup).
 
-On Unraid, image updates arrive the usual way: Docker tab "apply update", the Auto Update plugin, or Appdata Backup's "update containers after backup".
-
-**Don't use iVentoy's in-app updater.** It bypasses the hash check and is undone at the next container start. Update the container instead.
+**Don't use iVentoy's in-app updater.** It bypasses the hash check and is undone at the next container start. The container keeps itself current instead.
 
 Settings (`config.dat`), a Pro license file, `user/` and logs are kept across updates. iVentoy's own release files are replaced each time, the same as its own updater does.
+
+### Auto-update schedule
+
+`AUTO_UPDATE_SCHEDULE` controls when the container checks for — and pulls — a newer iVentoy, Windows ISO and Intel drivers:
+
+| Value | Behaviour |
+|---|---|
+| *(empty, default)* | Check once at container start. Ideal if the container restarts nightly (e.g. Appdata Backup) |
+| `0030` (an `HHMM` time) | Check at start **and** daily at that local time (here 12:30 AM). For containers that stay up for weeks |
+
+Every check is a no-op when nothing is newer, so it's safe to run often.
 
 ## Optional: Windows 11 ISO builder (beta)
 
@@ -90,31 +100,32 @@ How it works: at each container start (and, optionally, on a timer) it asks Micr
 |---|---|---|
 | `WINDOWS_ISO` | *(empty = off)* | Off / `latest` / a version like `26H2` — see above |
 | `WINDOWS_ISO_LANG` | `en-us` | Media language |
-| `WINDOWS_ISO_SCHEDULE` | *(empty)* | Empty → build once per container start. `24h`/`12h`/`7d`/seconds → also rebuild on a timer |
+
+The ISO is (re)checked on each auto-update pass — see `AUTO_UPDATE_SCHEDULE` above.
 
 Notes:
 - `/iso` must be mapped **read-write** for this.
 - The first build downloads a multi-GB ESD and takes a while; it runs in the background, so iVentoy starts and serves immediately.
 - Because this toolchain can't write UDF, an oversized `install.wim` is split into `install.swm` parts (<4 GiB each). Windows Setup auto-detects the split set — the installed OS is identical.
-- The builder only runs at container start (plus any timer), so a nightly container restart already keeps `latest` fresh.
+- The ISO is (re)built only when newer, on each auto-update pass — so a nightly restart (empty schedule) already keeps `latest` fresh.
 
 ## Optional: Windows driver-injection builder (beta)
 
-For unattended Windows installs on modern Intel machines, WinPE often can't see the NVMe disk until the **Intel VMD/RST storage driver** is loaded. iVentoy's *injection* feature solves this by extracting an archive into WinPE (`X:\`) at boot. This builder assembles that archive for you: it **pulls the current Intel VMD/RST driver straight from Intel's download CDN**, extracts it in userspace, and merges it with your own injection content into one `.zip`. Off by default; set `INJECTION_BUILD=true`.
+For unattended Windows installs on modern Intel machines, WinPE often can't see the NVMe disk until the **Intel RST/VMD storage driver** is loaded. iVentoy's *injection* feature solves this by extracting an archive into WinPE (`X:\`) at boot. This builder assembles that archive for you: it **pulls the current Intel RST/VMD driver straight from Intel's download CDN**, extracts it in userspace, and merges it with any custom files you provide into one `.zip`. Off by default; set `CUSTOM_INJECTION=true`.
 
 > **Beta, best-effort, no guarantees.** It relies on Intel's undocumented download-redirect behaviour and the internal packing of `SetupRST.exe`; either can change at any Intel release. It stages *unmodified* Intel driver files.
 
-How it works: for each Intel generation it covers, it resolves that generation's *current* driver via Intel's `cdrdv2` content redirect, downloads `SetupRST.exe`, and extracts the `.inf/.sys/.cat` (via `7z`, twice — the driver is a zip embedded in the installer's PE). It stages those under `$WinPEDriver$\` (WinPE auto-loads anything there) and copies your `--src` content in at the archive root. If nothing changed, it does nothing.
+How it works: for each Intel generation it covers, it resolves that generation's *current* driver via Intel's `cdrdv2` content redirect, downloads `SetupRST.exe`, and extracts the `.inf/.sys/.cat` (via `7z`, twice — the driver is a zip embedded in the installer's PE). It stages those under `$WinPEDriver$\` (WinPE auto-loads anything there) and copies your custom content in at the archive root. If nothing changed, it does nothing.
+
+**Custom content** goes in the appdata folder `injection/custom/` (i.e. `/config/injection/custom/` in the container). Anything there is copied into the archive root — e.g. `enroll.ppkg` under `$OEM$\$$\Setup\Scripts`, an `autounattend.xml` fallback. Leave it empty for a drivers-only archive.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `INJECTION_BUILD` | `false` | `true` builds the injection archive at start |
-| `INJECTION_SRC` | *(empty)* | A mounted folder of **your** injection content — `enroll.ppkg`, an `$OEM$` tree, an `autounattend.xml` fallback — copied in at the archive root. Empty = drivers-only archive |
+| `CUSTOM_INJECTION` | `false` | `true` builds the injection archive (on each auto-update pass) |
+| `RST_DRIVERS` | `true` | `true` pulls the current Intel RST/VMD storage drivers and includes them (every Intel client generation — see the table below — each auto-tracking its latest version). `false` builds from your custom content only. Requires `CUSTOM_INJECTION=true` |
 | `INJECTION_FILENAME` | `injection` | Output basename → `/config/injection/injection.zip`. Bind it once in iVentoy; it's replaced in place after that |
-| `INJECTION_DRIVERS` | `true` | `true` pulls the current Intel VMD/RST storage drivers and includes them (every Intel client generation — see the table below — each auto-tracking its latest version). `false` builds from `INJECTION_SRC` only |
-| `INJECTION_SCHEDULE` | *(empty)* | Empty → build once per start. `24h`/`7d`/seconds → also rebuild on a timer |
 
-Driver coverage when `INJECTION_DRIVERS=true` (one Intel download page per generation; each auto-tracks its current version):
+Driver coverage when `RST_DRIVERS=true` (one Intel download page per generation; each auto-tracks its current version):
 
 | Page id | Covers | Driver |
 |---|---|---|
@@ -126,7 +137,7 @@ Driver coverage when `INJECTION_DRIVERS=true` (one Intel download page per gener
 WinPE loads every staged driver but only the one matching the booting machine binds, so stacking all generations is safe. VMD exists only on 11th-Gen-and-newer; the 8th–11th-Gen packages are the older SATA-RAID driver, relevant only if that firmware is in RAID mode. (These generations are built in via `winject-build --pages`; the container always pulls the full set when drivers are enabled, so no per-model configuration is needed.)
 
 Notes:
-- The archive layout produced is `$WinPEDriver$\rst-<id>\…` (drivers) plus everything from your `INJECTION_SRC`. That matches the WinPE/`$OEM$` conventions Windows Setup expects.
+- The archive layout produced is `$WinPEDriver$\rst-<id>\…` (drivers) plus everything from `injection/custom/`. That matches the WinPE/`$OEM$` conventions Windows Setup expects.
 - **You still bind the archive once** per Windows ISO in iVentoy's *Image Management* page. Because the filename is stable and replaced in place, iVentoy picks up new builds with no re-binding.
 - If Intel changes `SetupRST.exe`'s packing, the build fails safe — it logs and keeps the last-good archive.
 
@@ -135,9 +146,10 @@ Notes:
 | Container path | Contents |
 |---|---|
 | `/config/data` | iVentoy settings (`config.dat`), Pro license, release data files |
-| `/config/user` | Auto-install scripts, injection archives, `tftproot` |
+| `/config/user` | Auto-install scripts, `tftproot` |
 | `/config/log` | iVentoy logs (also streamed to the container log) |
-| `/config/cache` | The verified official archive(s) |
+| `/config/cache` | The verified official iVentoy archive(s) |
+| `/config/injection` | Built injection archive (`injection.zip`); `custom/` holds your custom injection content |
 | `/iso` | ISO files (read-only is fine, unless the Windows ISO builder is enabled) |
 
 **Permissions.** iVentoy runs as root in the container but with **no capabilities**, so it can't bypass file permissions:
@@ -148,7 +160,8 @@ If `/config` isn't writable, the container stops with an error that says so.
 
 ## Building it yourself
 
+The image carries no iVentoy version, so there are no build args:
+
 ```
-read -r v s < IVENTOY_VERSION
-docker build --build-arg IVENTOY_VERSION=$v --build-arg IVENTOY_SHA256=$s -t iventoy .
+docker build -t iventoy .
 ```

@@ -14,12 +14,6 @@ RUN gcc -O2 -Wall -Werror -shared -fPIC -o /src/nosysmount.so /src/nosysmount.c 
 
 FROM ubuntu:24.04
 
-# Tested iVentoy version and the SHA-256 of its official archive
-# (iventoy-<version>-linux-x86_64-free.tar.gz). Set by CI from IVENTOY_VERSION.
-ARG IVENTOY_VERSION
-ARG IVENTOY_SHA256
-RUN test -n "$IVENTOY_VERSION" && test -n "$IVENTOY_SHA256"
-
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl procps \
@@ -38,23 +32,18 @@ COPY iso-builder/ms-root-2011.pem /usr/local/share/winiso/ms-root-2011.pem
 COPY iso-builder/winject-build /usr/local/bin/winject-build
 RUN chmod 0755 /usr/local/bin/iventoy-entrypoint /usr/local/bin/winiso-build /usr/local/bin/winject-build
 
-ENV IVENTOY_PINNED_VERSION=$IVENTOY_VERSION \
-    IVENTOY_PINNED_SHA256=$IVENTOY_SHA256 \
-    IVENTOY_VERSION="" \
+ENV IVENTOY_VERSION="" \
     AUTO_START_PXE=true \
+    AUTO_UPDATE_SCHEDULE="" \
     WINDOWS_ISO="" \
     WINDOWS_ISO_LANG=en-us \
-    WINDOWS_ISO_SCHEDULE="" \
-    INJECTION_BUILD=false \
-    INJECTION_SRC="" \
+    CUSTOM_INJECTION=false \
     INJECTION_FILENAME=injection \
-    INJECTION_DRIVERS=true \
-    INJECTION_SCHEDULE=""
+    RST_DRIVERS=true
 
 LABEL org.opencontainers.image.title="iVentoy (unofficial container)" \
-      org.opencontainers.image.description="Runs the official iVentoy PXE server without privileged mode; downloads and verifies the official release at first start. Not affiliated with iVentoy." \
-      org.opencontainers.image.licenses="MIT" \
-      io.iventoy.version=$IVENTOY_VERSION
+      org.opencontainers.image.description="Orchestrates the official iVentoy PXE server without privileged mode; downloads and verifies the latest official release at start. Not affiliated with iVentoy." \
+      org.opencontainers.image.licenses="MIT"
 
 VOLUME ["/config"]
 # 67/udp DHCP, 69/udp TFTP, 4011/udp proxy DHCP, 26000 web UI, 16000 HTTP boot,

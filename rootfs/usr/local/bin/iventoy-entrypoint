@@ -7,32 +7,29 @@
 #   AUTO_START_PXE    "true"    -> start the PXE service with the saved settings
 #
 # Optional Windows-ISO builder (beta QoL; off unless WINDOWS_ISO is set):
-#   WINDOWS_ISO             ""         -> disabled (default)
-#                           "latest"   -> keep the newest Windows 11 release present
-#                           "26H2"     -> pin a release (preserved once built)
-#   WINDOWS_ISO_FILENAME    ""         -> release-stamped name; set e.g. "Windows11"
-#                                         for a fixed path iVentoy never needs to re-bind
-#   WINDOWS_ISO_DELETE_OLD  "false"    -> "true" removes the builder's own superseded ISOs
-#   WINDOWS_ISO_LANG        "en-us"
+#   WINDOWS_ISO             ""         -> disabled: bring your own ISO in /iso (default)
+#                           "latest"   -> rolling: build the newest Windows 11 release as
+#                                         /iso/Windows11.iso, replaced in place each time
+#                           "26H2"     -> frozen: build that release as
+#                                         /iso/Windows11-<ver>.iso and keep it (coexists
+#                                         with other builds; only the current catalog
+#                                         release can be built)
+#   WINDOWS_ISO_LANG        "en-us"    -> media language
 #   WINDOWS_ISO_SCHEDULE    ""         -> build once per container start (default);
 #                                         "24h"/"12h"/"7d"/seconds -> also rebuild on a timer
-#   WINDOWS_ISO_WORK        ""         -> scratch dir (default /config/winiso-work)
 #
 # Optional injection-archive builder (beta; off unless INJECTION_BUILD=true):
 #   INJECTION_BUILD         false      -> true builds a WinPE injection .zip at start
 #   INJECTION_SRC           ""         -> a mounted folder of YOUR injection content
 #                                         (enroll.ppkg, $OEM$, autounattend fallback),
 #                                         copied into the archive root. Empty = drivers only
-#   INJECTION_FILENAME      injection  -> output basename (-> /config/injection/<name>.zip
-#                                         unless INJECTION_OUT_DIR is set); bind it once in
-#                                         iVentoy and it is replaced in place thereafter
+#   INJECTION_FILENAME      injection  -> output basename (-> /config/injection/<name>.zip);
+#                                         bind it once in iVentoy and it is replaced in place
 #   INJECTION_DRIVERS       true       -> pull the current Intel VMD/RST storage drivers
 #                                         from Intel and include them (covers every Intel
 #                                         client generation: 8th-9th, 10th-11th, 12th-15th +
 #                                         Core Ultra 1/2, Core Ultra 3). false = --src only
 #   INJECTION_SCHEDULE      ""         -> build once per start (default); "24h"/seconds -> timer
-#   INJECTION_OUT_DIR       ""         -> output dir (default /config/injection)
-#   INJECTION_WORK          ""         -> scratch dir (default /config/winject-work)
 #
 # Volumes: /config (settings, scripts, logs, download cache), /iso (ISO files).
 set -Eeuo pipefail
@@ -151,9 +148,9 @@ log "iVentoy running (PID $pid). Web UI on port 26000."
 
 # ------------------------------------------------ optional Windows-ISO builder
 # iVentoy is already serving; the builder runs in the background so a first-ever
-# build (a multi-GB download + reconstruction) never delays startup. A fixed
-# WINDOWS_ISO_FILENAME is replaced in place, so iVentoy serves the new build on
-# the next PXE boot with no re-binding.
+# build (a multi-GB download + reconstruction) never delays startup. The ISO name
+# is stable (Windows11.iso when rolling, Windows11-<ver>.iso when frozen), so
+# iVentoy serves the new build on the next PXE boot with no re-binding.
 builder_pid=""
 to_seconds() { # 24h|30m|7d|3600 -> seconds (echoes nothing if unset)
   case "$1" in
@@ -165,11 +162,15 @@ to_seconds() { # 24h|30m|7d|3600 -> seconds (echoes nothing if unset)
   esac
 }
 build_iso_once() {
-  local args=( --target "$WINDOWS_ISO" --out "$ISO_DIR" --work "${WINDOWS_ISO_WORK:-$CONFIG/winiso-work}" )
-  local delold="${WINDOWS_ISO_DELETE_OLD:-false}"; delold="${delold,,}"
-  [ -n "${WINDOWS_ISO_FILENAME:-}" ] && args+=( --out-name "$WINDOWS_ISO_FILENAME" )
-  [ "$delold" = "true" ]            && args+=( --delete-old )
-  [ -n "${WINDOWS_ISO_LANG:-}" ]    && args+=( --lang "$WINDOWS_ISO_LANG" )
+  local args=( --target "$WINDOWS_ISO" --out "$ISO_DIR" --work "$CONFIG/winiso-work" )
+  [ -n "${WINDOWS_ISO_LANG:-}" ] && args+=( --lang "$WINDOWS_ISO_LANG" )
+  if [ "${WINDOWS_ISO,,}" = "latest" ]; then
+    # Rolling: one fixed, self-replacing file; drop its backup so only the newest remains.
+    args+=( --out-name Windows11 --delete-old )
+  else
+    # Frozen: a version-stamped file kept alongside any others.
+    args+=( --out-name "Windows11-${WINDOWS_ISO^^}" )
+  fi
   log "ISO builder: winiso-build ${args[*]}"
   /usr/local/bin/winiso-build "${args[@]}" 2>&1 | sed 's/^/[winiso] /' \
     || log "WARNING: Windows ISO build failed; leaving any existing ISO in place"
@@ -194,8 +195,8 @@ fi
 # ------------------------------------------------ optional injection-archive builder
 inject_pid=""
 build_inject_once() {
-  local args=( --out "${INJECTION_OUT_DIR:-$CONFIG/injection}" --out-name "${INJECTION_FILENAME:-injection}"
-               --work "${INJECTION_WORK:-$CONFIG/winject-work}" )
+  local args=( --out "$CONFIG/injection" --out-name "${INJECTION_FILENAME:-injection}"
+               --work "$CONFIG/winject-work" )
   local drv="${INJECTION_DRIVERS:-true}"; drv="${drv,,}"
   [ "$drv" = "true" ] || args+=( --no-drivers )
   [ -n "${INJECTION_SRC:-}" ] && args+=( --src "$INJECTION_SRC" )

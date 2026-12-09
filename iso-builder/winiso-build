@@ -13,8 +13,9 @@
 #   --out DIR        where the finished ISO is placed (atomic move). Required.
 #   --work DIR       scratch dir for download+reconstruction (default: <out>/.winiso-work)
 #   --out-name NAME  fixed output basename (no .iso) -> stable path across releases
-#                    (the entrypoint sets this from WINDOWS_ISO_FILENAME)
-#   --delete-old     remove the builder's own superseded ISOs after a successful build
+#                    (the entrypoint sets this to Windows11 or Windows11-<version>)
+#   --delete-old     after a successful build, drop this ISO's .prev backup (keep only
+#                     the newest of this name); never touches a sibling or hand-placed ISO
 #   --lang CODE      media language (default: en-us)
 #   --arch x64       (only x64 supported for now)
 #   --force          rebuild even if an up-to-date ISO is already present
@@ -272,18 +273,11 @@ mv -f "$TMPISO" "$ISO"            # rename replaces the dir entry; in-flight cli
 echo "$REL $BU" > "$SIDE"
 log "done: $ISO  (release $REL, build $BU, $(du -h "$ISO" | cut -f1))"
 
-# Optional: remove the builder's OWN superseded ISOs so only the newest remains.
-# Safety: only files that carry our sidecar (.built) are ever deleted -- never a
-# hand-placed ISO. Never the file we just wrote.
+# Optional: drop this ISO's backup copy so only the newest of THIS name remains.
+# Scoped to the file we just wrote -- never a sibling ISO (e.g. a frozen version)
+# and never a hand-placed one.
 if [ "$DELOLD" = 1 ]; then
   rm -f "$ISO.prev"
-  for side in "$OUT"/*.iso.built; do
-    [ -e "$side" ] || continue
-    old="${side%.built}"
-    [ "$old" = "$ISO" ] && continue
-    log "delete-old: removing superseded $old"
-    rm -f "$old" "$old.prev" "$side"
-  done
 fi
 
 rm -rf "$STAGE"

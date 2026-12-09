@@ -78,16 +78,19 @@ A convenience feature that keeps a current, **stock** Windows 11 install ISO in 
 
 How it works: at each container start (and, optionally, on a timer) it asks Microsoft's own Windows Update catalog for the current consumer Windows 11 ESD, downloads it, verifies its SHA-256, and reconstructs a bootable ISO entirely in userspace (`wimlib-imagex` + `xorriso`) — keeping the media's own Microsoft-signed UEFI/BIOS boot files, so Secure Boot is unaffected. If the ISO it would build is already present, it does nothing.
 
+`WINDOWS_ISO` is the master switch, with three modes:
+
+| `WINDOWS_ISO` | Mode | Result |
+|---|---|---|
+| *(empty)* | **off** | No ISO is built — bring your own in `/iso` (default) |
+| `latest` | **rolling** | Builds the newest Windows 11 release as `/iso/Windows11.iso`, replaced in place on every new build. One file, always current, **no re-binding** in iVentoy |
+| `26H2` (a version) | **frozen** | Builds that release once as `/iso/Windows11-26H2.iso` and keeps it. Coexists with other builds. Only the release Microsoft currently ships can be built (the catalog serves no older one) |
+
 | Variable | Default | Meaning |
 |---|---|---|
-| `WINDOWS_ISO` | *(empty = off)* | `latest` keeps the newest release present; a pin like `26H2` is built once and then preserved |
-| `WINDOWS_ISO_FILENAME` | *(empty)* | Fixed output name (no extension), e.g. `Windows11`. The file is replaced in place, so **iVentoy needs no re-binding** when a new build lands. Empty → a release-stamped name |
-| `WINDOWS_ISO_DELETE_OLD` | `false` | `true` removes the builder's *own* superseded ISOs (never a hand-placed one). With a fixed name, this leaves exactly one Windows ISO |
+| `WINDOWS_ISO` | *(empty = off)* | Off / `latest` / a version like `26H2` — see above |
 | `WINDOWS_ISO_LANG` | `en-us` | Media language |
 | `WINDOWS_ISO_SCHEDULE` | *(empty)* | Empty → build once per container start. `24h`/`12h`/`7d`/seconds → also rebuild on a timer |
-| `WINDOWS_ISO_WORK` | `/config/winiso-work` | Scratch dir. Needs ~16 GB free *during* a build; emptied afterward |
-
-**"Always newest" recipe:** `WINDOWS_ISO=latest`, `WINDOWS_ISO_FILENAME=Windows11`, `WINDOWS_ISO_DELETE_OLD=true` → your `/iso` always holds one file, `Windows11.iso`, tracking the latest build, with nothing to change in iVentoy.
 
 Notes:
 - `/iso` must be mapped **read-write** for this.
@@ -110,7 +113,6 @@ How it works: for each Intel generation it covers, it resolves that generation's
 | `INJECTION_FILENAME` | `injection` | Output basename → `/config/injection/injection.zip`. Bind it once in iVentoy; it's replaced in place after that |
 | `INJECTION_DRIVERS` | `true` | `true` pulls the current Intel VMD/RST storage drivers and includes them (every Intel client generation — see the table below — each auto-tracking its latest version). `false` builds from `INJECTION_SRC` only |
 | `INJECTION_SCHEDULE` | *(empty)* | Empty → build once per start. `24h`/`7d`/seconds → also rebuild on a timer |
-| `INJECTION_OUT_DIR` | `/config/injection` | Where the archive is written |
 
 Driver coverage when `INJECTION_DRIVERS=true` (one Intel download page per generation; each auto-tracks its current version):
 

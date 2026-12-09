@@ -22,8 +22,13 @@
 #                     usually required for a real build: enroll.ppkg, $OEM$, autounattend)
 #   --work DIR        scratch dir (default: <out>/.winject-work)
 #   --pages LIST      comma-separated Intel download page IDs to pull VMD/RST drivers from.
-#                     Default 849936 (Intel RST/VMD driver, 12th-15th Gen; covers VMD on
-#                     all current platforms). Each page auto-resolves to its CURRENT driver.
+#                     Each page auto-resolves to its CURRENT driver. Default covers every
+#                     Intel client generation so the right driver is present regardless of
+#                     the machine's age:
+#                       19755  -> 8th/9th Gen  (iaStorAC/iaAHCIC, SATA RAID/AHCI)
+#                       19512  -> 10th/11th Gen (iaStorAC/iaAHCIC)
+#                       849936 -> 12th-15th Gen + Core Ultra 1/2 (iaStorVD, VMD)
+#                       920456 -> Core Ultra Series 3            (iaStorVD21, VMD)
 #   --exe-name NAME   installer filename inside the Intel bucket (default SetupRST.exe)
 #   --no-drivers      skip the Intel pull; archive only --src content
 #   --force           rebuild even if nothing changed
@@ -36,7 +41,7 @@ log(){ echo "[winject $(date -u +%H:%M:%S)] $*" >&2; }
 die(){ echo "[winject] ERROR: $*" >&2; exit 1; }
 
 # ----------------------------------------------------------------- args
-OUT=""; NAME="injection"; SRC=""; WORK=""; PAGES="849936"; EXE_NAME="SetupRST.exe"
+OUT=""; NAME="injection"; SRC=""; WORK=""; PAGES="19755,19512,849936,920456"; EXE_NAME="SetupRST.exe"
 NODRV=0; FORCE=0; DRYRUN=0
 while [ $# -gt 0 ]; do
   case "$1" in

@@ -108,14 +108,24 @@ How it works: for each Intel download **page id** you list, it resolves that pag
 | `INJECTION_BUILD` | `false` | `true` builds the injection archive at start |
 | `INJECTION_SRC` | *(empty)* | A mounted folder of **your** injection content — `enroll.ppkg`, an `$OEM$` tree, an `autounattend.xml` fallback — copied in at the archive root. Empty = drivers-only archive |
 | `INJECTION_FILENAME` | `injection` | Output basename → `/config/injection/injection.zip`. Bind it once in iVentoy; it's replaced in place after that |
-| `INJECTION_PAGES` | `849936` | Comma-separated Intel download page id(s). `849936` = Intel RST/VMD driver, 12th–15th Gen (covers VMD on all current platforms). Add ids for other generations |
+| `INJECTION_PAGES` | `19755,19512,849936,920456` | Comma-separated Intel download page id(s); each auto-tracks its current version. The default covers **every** Intel client generation so the right driver is present regardless of machine age (see the table below). Trim it to just your generation(s) for a smaller archive |
 | `INJECTION_SCHEDULE` | *(empty)* | Empty → build once per start. `24h`/`7d`/seconds → also rebuild on a timer |
 | `INJECTION_OUT_DIR` | `/config/injection` | Where the archive is written |
+
+Default driver coverage (one Intel download page per generation; each auto-tracks its current version):
+
+| Page id | Covers | Driver |
+|---|---|---|
+| `19755` | 8th / 9th Gen | `iaStorAC` + `iaAHCIC` (SATA RAID / AHCI) |
+| `19512` | 10th / 11th Gen | `iaStorAC` + `iaAHCIC` |
+| `849936` | 12th–15th Gen + Core Ultra Series 1/2 | `iaStorVD` (VMD) |
+| `920456` | Core Ultra Series 3 | `iaStorVD21` (VMD) |
+
+WinPE loads every staged driver but only the one matching the booting machine binds, so stacking all generations is safe. VMD exists only on 11th-Gen-and-newer; the 8th–11th-Gen packages are the older SATA-RAID driver, relevant only if that firmware is in RAID mode. To find another page's id, open its driver page on Intel's site — the id is the number in the URL (`…/download/<id>/…`).
 
 Notes:
 - The archive layout produced is `$WinPEDriver$\rst-<id>\…` (drivers) plus everything from your `INJECTION_SRC`. That matches the WinPE/`$OEM$` conventions Windows Setup expects.
 - **You still bind the archive once** per Windows ISO in iVentoy's *Image Management* page. Because the filename is stable and replaced in place, iVentoy picks up new builds with no re-binding.
-- Finding the Intel page id: open the driver's page on Intel's site; the id is the number in the URL (e.g. `…/download/849936/…`).
 - If Intel changes `SetupRST.exe`'s packing, the build fails safe — it logs and keeps the last-good archive.
 
 ## Volumes

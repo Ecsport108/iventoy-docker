@@ -19,6 +19,14 @@ REPO=ventoy/PXE
 log() { echo "[iventoy-docker] $*"; }
 die() { log "ERROR: $*"; exit 1; }
 
+# With every capability dropped, root in the container can't override file
+# permissions: /config must be writable as-is.
+probe="$CONFIG/.write-test.$$"
+if ! (: > "$probe") 2>/dev/null; then
+  die "$CONFIG is not writable. The container runs with no capabilities, so root inside it can't bypass file permissions. Make the host folder writable (on Unraid, let Docker create it, or: chmod 777 <folder>), then restart."
+fi
+rm -f "$probe"
+
 # ---------------------------------------------------------------- version
 requested="${IVENTOY_VERSION:-}"
 expected_sha=""

@@ -24,6 +24,9 @@ trap cleanup EXIT
 mkdir -p "$work/config/cache" "$work/iso"
 cp "$archive" "$work/config/cache/"
 cp "$iso" "$work/iso/"
+# Like an Unraid share: world-writable folders, world-readable files. The
+# container has no capabilities, so it can't override stricter permissions.
+chmod -R a+rwX "$work"
 
 docker network create --internal "$net" >/dev/null
 docker run -d --name "$name" --label iventoy-smoke=1 --network "$net" \

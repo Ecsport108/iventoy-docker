@@ -78,6 +78,12 @@ Settings (`config.dat`), a Pro license file, `user/` and logs are kept across up
 | `/config/cache` | The verified official archive(s) |
 | `/iso` | ISO files (read-only is fine) |
 
+**Permissions.** iVentoy runs as root in the container but with **no capabilities**, so it can't bypass file permissions:
+- the appdata folder must be writable by root or by everyone. On Unraid, letting Docker create it (the default) is enough.
+- ISO files must be readable by everyone. Unraid's share defaults already allow this.
+
+If `/config` isn't writable, the container stops with an error that says so.
+
 ## Building it yourself
 
 ```

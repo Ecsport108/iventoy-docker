@@ -58,7 +58,7 @@ The container then runs with **no capabilities at all**. iVentoy must be on the 
 
 This image is a thin **orchestrator**: it contains no iVentoy. At start it resolves the newest iVentoy release, downloads the official archive and verifies its **SHA-256** before running it unmodified.
 
-| `IVENTOY_VERSION` | Behaviour |
+| `IVENTOY_VERSION` | Behavior |
 |---|---|
 | *(empty, recommended)* | Run the **newest** iVentoy release, re-checked on every update pass |
 | `1.0.52` | Pin that exact version (hold back or roll back; not auto-updated) |
@@ -73,7 +73,7 @@ Settings (`config.dat`), a Pro license file, `user/` and logs are kept across up
 
 `AUTO_UPDATE_SCHEDULE` controls when the container checks for — and pulls — a newer iVentoy, Windows ISO and Intel drivers:
 
-| Value | Behaviour |
+| Value | Behavior |
 |---|---|
 | *(empty, default)* | Check once at container start. Ideal if the container restarts nightly (e.g. Appdata Backup) |
 | `0030` (an `HHMM` time) | Check at start **and** daily at that local time (here 12:30 AM). For containers that stay up for weeks |
@@ -84,7 +84,7 @@ Every check is a no-op when nothing is newer, so it's safe to run often.
 
 A convenience feature that keeps a current, **stock** Windows 11 install ISO in your `/iso` folder automatically, so you don't download it by hand. It's **off by default**; set `WINDOWS_ISO` to turn it on.
 
-> **Beta, best-effort, no guarantees.** It relies on undocumented Microsoft catalog behaviour and may break at any Windows release. It produces *unmodified* Microsoft media — it doesn't touch the image, and you are responsible for your own Windows licensing.
+> **Beta, best-effort, no guarantees.** It relies on undocumented Microsoft catalog behavior and may break at any Windows release. It produces *unmodified* Microsoft media — it doesn't touch the image, and you are responsible for your own Windows licensing.
 
 How it works: at each container start (and, optionally, on a timer) it asks Microsoft's own Windows Update catalog for the current consumer Windows 11 ESD, downloads it, verifies its SHA-256, and reconstructs a bootable ISO entirely in userspace (`wimlib-imagex` + `xorriso`) — keeping the media's own Microsoft-signed UEFI/BIOS boot files, so Secure Boot is unaffected. If the ISO it would build is already present, it does nothing.
 
@@ -113,7 +113,7 @@ Notes:
 
 For unattended Windows installs on modern Intel machines, WinPE often can't see the NVMe disk until the **Intel RST/VMD storage driver** is loaded. iVentoy's *injection* feature solves this by extracting an archive into WinPE (`X:\`) at boot. This builder assembles that archive for you: it **pulls the current Intel RST/VMD driver straight from Intel's download CDN**, extracts it in userspace, and merges it with any custom files you provide into one `.zip`. Off by default; set `CUSTOM_INJECTION=true`.
 
-> **Beta, best-effort, no guarantees.** It relies on Intel's undocumented download-redirect behaviour and the internal packing of `SetupRST.exe`; either can change at any Intel release. It stages *unmodified* Intel driver files.
+> **Beta, best-effort, no guarantees.** It relies on Intel's undocumented download-redirect behavior and the internal packing of `SetupRST.exe`; either can change at any Intel release. It stages *unmodified* Intel driver files.
 
 How it works: for each Intel generation it covers, it resolves that generation's *current* driver via Intel's `cdrdv2` content redirect, downloads `SetupRST.exe`, and extracts the `.inf/.sys/.cat` (via `7z`, twice — the driver is a zip embedded in the installer's PE). It stages those under `$WinPEDriver$\` (WinPE auto-loads anything there) and copies your custom content in at the archive root. If nothing changed, it does nothing.
 

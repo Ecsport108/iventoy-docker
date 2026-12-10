@@ -61,9 +61,20 @@ wait_status(){  # wait_status SECONDS -> echoes the settled status (ready/runnin
 
 # Wait for iVentoy's startup ISO scan to finish.
 st=$(wait_status 180)
+# A rescan while PXE runs keeps the cached entry of a replaced ISO (old size and OS
+# type), so stop PXE, rescan, and start it again below.
+refresh_stopped=0
 if [ "$REFRESH" = 1 ]; then
-  if [ "$st" = running ] || [ "$st" = ready ]; then
+  if [ "$st" = running ]; then
+    if ok "$(api '{"method":"stop_server"}')" && [ "$(wait_status 60)" = ready ]; then
+      refresh_stopped=1; st=ready
+    else
+      log "WARNING: could not stop PXE to rescan the ISO folder"; st=$(wait_status 60)
+    fi
+  fi
+  if [ "$st" = ready ]; then
     ok "$(api '{"method":"refresh_img_list"}')" && st=$(wait_status 300)
+    log "rescanned the ISO folder"
   fi
 fi
 
@@ -79,7 +90,9 @@ declare -A INFO
 win_ids=()
 for id in $ids; do
   info=$(api "{\"method\":\"get_img_info\",\"id\":$id}")
-  [ "$(jq -r '.os // empty' <<<"$info")" = WinPE ] || continue
+  # iVentoy labels a standard Windows installer "Windows"; split-image (.swm) or
+  # other Windows-PE-based ISOs come up as "WinPE". Bind both.
+  case "$(jq -r '.os // empty' <<<"$info")" in Windows|WinPE) ;; *) continue;; esac
   INFO[$id]="$info"; win_ids+=("$id")
 done
 if [ "${#win_ids[@]}" -eq 0 ]; then
@@ -160,12 +173,12 @@ if [ "${#calls[@]}" -eq 0 ] && [ "$reload" = 0 ]; then
   [ "${#win_ids[@]}" -gt 0 ] && log "iVentoy settings current (injection$([ -n "$inj" ] || echo ' none'), ${#scripts[@]} auto-install script(s), mode $MODE)"
   save_state
   # Auto-start failed or PXE was stopped: start it if the container is meant to.
-  [ "$st" = ready ] && [ "$want_pxe" = 1 ] && start_pxe
+  [ "$st" = ready ] && { [ "$want_pxe" = 1 ] || [ "$refresh_stopped" = 1 ]; } && start_pxe
   exit 0
 fi
 
 # ---------------------------------------------------------------- apply
-was_running=0
+was_running=$refresh_stopped
 if [ "$st" = running ]; then
   was_running=1
   ok "$(api '{"method":"stop_server"}')" || { log "WARNING: could not stop PXE to apply settings"; exit 1; }

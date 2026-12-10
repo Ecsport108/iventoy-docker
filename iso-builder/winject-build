@@ -145,6 +145,15 @@ pull_and_extract(){
 # ----------------------------------------------------------------- main
 [ "$NODRV" = 1 ] || plan_drivers
 [ "$NODRV" = 1 ] || [ "${#PLAN[@]}" -gt 0 ] || die "no Intel drivers could be resolved (and --no-drivers not set)"
+# A transient Intel CDN hiccup must not replace a complete archive with one missing a
+# generation: if some pages didn't resolve and an archive exists, keep it for now.
+if [ "$NODRV" = 0 ] && [ "$FORCE" = 0 ] && [ -f "$ARCHIVE" ]; then
+  want=$(echo "$PAGES" | tr ',' '\n' | tr -d ' ' | grep -c .)
+  if [ "${#PLAN[@]}" -lt "$want" ]; then
+    log "WARN: only ${#PLAN[@]} of $want driver pages resolved; keeping the existing archive until all do"
+    exit 0
+  fi
+fi
 
 FP=$(fingerprint)
 if [ -f "$ARCHIVE" ] && [ "$FORCE" = 0 ] && [ -f "$STATE" ] && [ "$(cat "$STATE" 2>/dev/null)" = "$FP" ]; then

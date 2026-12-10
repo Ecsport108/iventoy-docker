@@ -34,11 +34,15 @@ COPY iso-builder/winject-build /usr/local/bin/winject-build
 # join) built from a byte-exact Windows Configuration Designer template.
 COPY iso-builder/ppkg-build /usr/local/bin/ppkg-build
 COPY iso-builder/ppkg-template/ /usr/local/share/ppkg-template/
-RUN chmod 0755 /usr/local/bin/iventoy-entrypoint /usr/local/bin/winiso-build /usr/local/bin/winject-build /usr/local/bin/ppkg-build
+# Applies the container-managed iVentoy settings (bindings, menu/auto) via its web API.
+COPY iso-builder/iventoy-config /usr/local/bin/iventoy-config
+RUN chmod 0755 /usr/local/bin/iventoy-entrypoint /usr/local/bin/winiso-build /usr/local/bin/winject-build /usr/local/bin/ppkg-build /usr/local/bin/iventoy-config
 
 ENV IVENTOY_VERSION="" \
     AUTO_START_PXE=true \
     AUTO_UPDATE_SCHEDULE="" \
+    IVENTOY_WEBUI_PASSWORD="" \
+    AUTO_INSTALL=menu \
     WINDOWS_ISO=false \
     WINDOWS_ISO_AUTO_UPDATE=true \
     WINDOWS_ISO_LANG=en-us \

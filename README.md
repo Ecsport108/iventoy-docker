@@ -161,6 +161,26 @@ You only sign in again if the stored sign-in is revoked: the account's password 
 - **How the package is built:** a `.ppkg` is a WIM. The container fills a byte-exact copy of what Windows Configuration Designer writes for *Accounts → Azure (Authority + BPRT)* and packs it with `wimlib`. Nothing else is in the package: no device name, accounts or OOBE settings.
 - If you'd rather place your own `enroll.ppkg` under `injection/custom/`, leave this off. With it on, the managed package replaces a hand-placed one (the log notes it).
 
+## Optional: let the container configure iVentoy
+
+Give the container iVentoy's web UI password and it does the per-ISO clicking for you, through the same JSON API the web UI uses:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `IVENTOY_WEBUI_PASSWORD` | *(empty)* | The password for iVentoy's web UI user `admin` (*Login Required* on; change it from the default `admin/admin` first). Empty = the container leaves iVentoy's image settings alone |
+| `AUTO_INSTALL` | `menu` | `menu`: a PXE-booted machine shows the boot menu and waits for someone to pick the install. `auto`: `Windows11.iso` is the default entry and its first auto-install script starts by itself after 10 seconds |
+
+With the password set, at every start and update check the container:
+
+- **binds `injection.zip`** as the injection archive of every Windows ISO,
+- **binds every file in the appdata `autoinstall/` folder** (`/config/autoinstall/`, e.g. your `autounattend.xml`) as an auto-install script of every Windows ISO, and removes scripts it bound whose file is gone. An `autounattend.xml` there is also copied into the injection archive's root, as a fallback for answer-file scripts that look for it in `X:\`,
+- **applies `AUTO_INSTALL`**: in `auto` it sets the default boot entry, the default script and a 10-second countdown; switching back to `menu` undoes exactly those,
+- **restarts PXE when needed.** iVentoy accepts these changes only while PXE is stopped, and it loads the archive and scripts into memory when PXE starts, so a rebuilt archive (a new driver, a renewed enrollment package) or an edited script is only served after a restart. The container stops PXE for a few seconds, applies the changes, and starts it again with your saved network settings. When nothing changed it leaves PXE alone. It also starts PXE if iVentoy's own auto-start didn't (with `AUTO_START_PXE=true`).
+
+> ⚠️ **`AUTO_INSTALL=auto` wipes the disk of any machine that PXE-boots on that network**, with no keypress. Use it only on an isolated build network or VLAN. In `menu` mode nothing happens until someone chooses the install.
+
+The API is undocumented. If a call fails, the container logs it and iVentoy keeps its current settings. Your answer file usually holds a local admin password, so keep it in appdata and out of any repository.
+
 ## Volumes
 
 | Container path | Contents |
@@ -170,6 +190,7 @@ You only sign in again if the stored sign-in is revoked: the account's password 
 | `/config/log` | iVentoy logs (also streamed to the container log) |
 | `/config/cache` | The verified official iVentoy archive(s) |
 | `/config/injection` | Built injection archive (`injection.zip`); `custom/` holds your custom injection content |
+| `/config/autoinstall` | Auto-install scripts (e.g. `autounattend.xml`) the container binds to each Windows ISO when the web UI password is set |
 | `/config/provisioning` | Enrollment-package state: the stored sign-in (secret), `package.json` (current token's account and expiry), and the generated `enroll.ppkg` |
 | `/iso` | ISO files (read-only is fine, unless the Windows ISO builder is enabled) |
 

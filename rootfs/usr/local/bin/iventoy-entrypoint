@@ -40,6 +40,15 @@
 #                                      the container log shows a device code; sign in as a
 #                                      Device Enrollment Manager (Cloud Device Administrator,
 #                                      never a Global Admin). It then renews on its own.
+#
+#   IVENTOY_WEBUI_PASSWORD ""     -> iVentoy's web UI password (user admin). When set, the
+#                                      container configures iVentoy itself: binds
+#                                      injection.zip and every file in /config/autoinstall/
+#                                      (e.g. autounattend.xml) to each Windows ISO, and
+#                                      restarts PXE when they change so the new copy is served
+#   AUTO_INSTALL          menu      -> menu: the boot menu waits for someone to choose.
+#                                      auto: Windows11.iso + its first script start by
+#                                      themselves after 10 s (zero-touch; wipes the disk!)
 
 CONFIG=/config
 ISO_DIR=/iso
@@ -51,6 +60,7 @@ INJECT_OUT="$CONFIG/injection"
 INJECT_SRC="$CONFIG/injection/custom"
 PROV_DIR="$CONFIG/provisioning"          # sign-in + package state (secrets, mode 700)
 PROV_OUT="$PROV_DIR/inject"              # generated injection content ($OEM$\...\enroll.ppkg)
+AUTOINSTALL_DIR="$CONFIG/autoinstall"   # auto-install scripts to bind (autounattend.xml)
 
 # Logs go to stderr so they never pollute a value captured with $(...).
 # Docker captures stdout and stderr alike, so the container log is unaffected.
@@ -64,7 +74,7 @@ if ! (: > "$probe") 2>/dev/null; then
   die "$CONFIG is not writable. The container runs with no capabilities, so root inside it can't bypass file permissions. Make the host folder writable (on Unraid, let Docker create it, or: chmod 777 <folder>), then restart."
 fi
 rm -f "$probe"
-mkdir -p "$CACHE" "$CONFIG/data" "$CONFIG/user" "$CONFIG/log" "$ISO_DIR" "$INJECT_SRC"
+mkdir -p "$CACHE" "$CONFIG/data" "$CONFIG/user" "$CONFIG/log" "$ISO_DIR" "$INJECT_SRC" "$AUTOINSTALL_DIR"
 
 # ---------------------------------------------------------------- iVentoy fetch
 iventoy_latest() {  # echoes the newest release version, or nothing on failure
@@ -238,11 +248,13 @@ build_ppkg_once() {
 
 build_inject_once() {
   local drv="${RST_DRIVERS:-false}"; drv="${drv,,}"
-  local custom=no prov=no
+  local custom=no prov=no auto=no
   [ -d "$INJECT_SRC" ] && [ -n "$(ls -A "$INJECT_SRC" 2>/dev/null)" ] && custom=yes
   prov_on && [ -n "$(find "$PROV_OUT" -type f 2>/dev/null | head -n1)" ] && prov=yes
+  # The answer file also goes in at the archive root, as the fallback pe.cmd looks for.
+  [ -f "$AUTOINSTALL_DIR/autounattend.xml" ] && auto=yes
   # Build the archive if drivers are wanted or there is content to include.
-  [ "$drv" = "true" ] || [ "$custom" = "yes" ] || [ "$prov" = "yes" ] || return 0
+  [ "$drv" = "true" ] || [ "$custom" = "yes" ] || [ "$prov" = "yes" ] || [ "$auto" = "yes" ] || return 0
   (
     flock -n 200 || { log "injection build already in progress; skipping this pass"; exit 0; }
     au="${RST_DRIVERS_AUTO_UPDATE:-true}"
@@ -252,6 +264,7 @@ build_inject_once() {
     fi
     args=( --out "$INJECT_OUT" --out-name injection --work "$CONFIG/winject-work" )
     [ "$drv" = "true" ] || args+=( --no-drivers )
+    [ "$auto" = "yes" ] && args+=( --src "$AUTOINSTALL_DIR" )
     [ "$custom" = "yes" ] && args+=( --src "$INJECT_SRC" )
     # Generated content last, so the managed enroll.ppkg wins over a hand-placed one.
     [ "$prov" = "yes" ] && args+=( --src "$PROV_OUT" )
@@ -263,7 +276,22 @@ build_inject_once() {
 
 # Quick steps first: the enrollment package (which may show a sign-in code) and the
 # injection archive, then the long Windows ISO build.
-run_builders() { build_ppkg_once; build_inject_once; build_iso_once; true; }
+# configure_iventoy [--refresh]: bind the archive/scripts and pick menu/auto through
+# iVentoy's web API (needs IVENTOY_WEBUI_PASSWORD; a no-op when nothing changed).
+configure_iventoy() {
+  [ -n "${IVENTOY_WEBUI_PASSWORD:-}" ] || return 0
+  ( flock 200; /usr/local/bin/iventoy-config "$@" ) 200>"$CONFIG/.iventoy-config.lock" \
+    || log "WARNING: could not apply iVentoy settings (see above); iVentoy keeps its current ones"
+}
+iso_stamp() { stat -c '%s %Y' "$ISO_DIR/Windows11.iso" 2>/dev/null; }
+run_builders() {
+  build_ppkg_once; build_inject_once; configure_iventoy
+  local before; before=$(iso_stamp)
+  build_iso_once
+  # A new or rebuilt ISO: have iVentoy rescan, then bind it.
+  [ "$(iso_stamp)" = "$before" ] || configure_iventoy --refresh
+  true
+}
 # Until the one-time sign-in is done, retry just the enrollment steps between passes.
 prov_waiting() { prov_on && [ ! -f "$PROV_DIR/credential.json" ]; }
 
@@ -332,7 +360,7 @@ while true; do
   elif prov_waiting && [ "$(date +%s)" -ge "$prov_next" ] && ! kill -0 "${prov_pid:-0}" 2>/dev/null; then
     # A code is valid for 15 min, so offer a fresh one about every 16. (The step locks
     # keep this from colliding with a full pass that is still running.)
-    { build_ppkg_once; build_inject_once; } &
+    { build_ppkg_once; build_inject_once; configure_iventoy; } &
     prov_pid=$!
     prov_next=$(( $(date +%s) + 960 ))
   fi

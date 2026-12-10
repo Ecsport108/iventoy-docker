@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# iventoy-config -- apply the container-managed iVentoy settings through iVentoy's own web
+# API (the JSON API its web UI uses, at /iventoy/json), so nobody has to click them:
+#
+#   * every Windows ISO gets /config/injection/injection.zip as its injection archive
+#     (when that archive exists)
+#   * every file in /config/autoinstall/ is bound as an auto-install script to every
+#     Windows ISO (e.g. your autounattend.xml)
+#   * AUTO_INSTALL=menu  -> no default script: the boot menu waits for someone to choose
+#     AUTO_INSTALL=auto  -> Windows11.iso is the default boot entry and its first script
+#                           is chosen automatically after a short countdown (zero-touch)
+#   * PXE is (re)started afterwards when it was running or AUTO_START_PXE=true
+#
+# iVentoy only accepts image changes while PXE is stopped, so when something must change
+# PXE is stopped for a few seconds and started again with its saved network settings.
+# Nothing changes (and PXE is not touched) when everything is already as desired.
+#
+#   iventoy-config [--refresh]     --refresh: rescan the ISO folder first (after an ISO build)
+#
+# Needs IVENTOY_WEBUI_PASSWORD (user admin). The API is undocumented: if a call fails the
+# script logs it and leaves iVentoy as it was. Deps: curl, jq, sha256sum.
+set -uo pipefail
+umask 077
+
+API="http://127.0.0.1:26000/iventoy/json"
+INJ="/config/injection/injection.zip"
+SCRIPTS_DIR="/config/autoinstall"
+STATE="/config/.iventoy-managed.json"   # what this script set, so it can undo it later
+MODE="${AUTO_INSTALL:-menu}"; MODE="${MODE,,}"
+TIMEOUT=10                              # seconds: boot menu and script countdown in auto mode
+DEFAULT_ISO="iso/Windows11.iso"
+
+log(){ echo "[iventoy-config] $*" >&2; }
+JAR=$(mktemp)
+api(){ curl -sS --max-time 30 -c "$JAR" -b "$JAR" -H 'Content-Type: application/json' -d "$1" "$API" 2>/dev/null; }
+ok(){ [ "$(jq -r '.result // empty' <<<"$1" 2>/dev/null)" = success ]; }
+cleanup(){ api '{"method":"logout"}' >/dev/null 2>&1; rm -f "$JAR"; }
+trap cleanup EXIT
+
+case "$MODE" in menu|auto) ;; *) log "AUTO_INSTALL='$MODE' is not menu or auto; using menu"; MODE=menu;; esac
+[ -n "${IVENTOY_WEBUI_PASSWORD:-}" ] || { log "IVENTOY_WEBUI_PASSWORD not set; not managing iVentoy's settings"; exit 0; }
+REFRESH=0; [ "${1:-}" = "--refresh" ] && REFRESH=1
+
+# ---------------------------------------------------------------- session
+hash=$(printf '%s' "$IVENTOY_WEBUI_PASSWORD" | sha256sum | cut -d' ' -f1)
+login=$(api "$(jq -cn --arg p "$hash" '{method:"login", name:"admin", pwd:$p}')")
+if ! ok "$login"; then
+  log "WARNING: could not log into iVentoy's web API as admin ($(jq -r '.result // "no response"' <<<"$login" 2>/dev/null)). Check IVENTOY_WEBUI_PASSWORD."
+  exit 1
+fi
+
+status(){ api '{"method":"query_status"}' | jq -r '.status // empty' 2>/dev/null; }
+wait_status(){  # wait_status SECONDS -> echoes the settled status (ready/running/...)
+  local s="" i
+  for ((i = 0; i < $1 * 2; i++)); do
+    s=$(status)
+    case "$s" in stopping|starting|refreshing|"") sleep 0.5;; *) break;; esac
+  done
+  echo "$s"
+}
+
+# Wait for iVentoy's startup ISO scan to finish.
+st=$(wait_status 180)
+if [ "$REFRESH" = 1 ]; then
+  if [ "$st" = running ] || [ "$st" = ready ]; then
+    ok "$(api '{"method":"refresh_img_list"}')" && st=$(wait_status 300)
+  fi
+fi
+
+# ---------------------------------------------------------------- desired state
+inj=""; [ -f "$INJ" ] && inj="$INJ"
+mapfile -t scripts < <(find "$SCRIPTS_DIR" -maxdepth 1 -type f ! -name '.*' 2>/dev/null | sort)
+prev_scripts=$(jq -c '.scripts // []' "$STATE" 2>/dev/null || echo '[]')
+prev_auto=$(jq -r '.auto // false' "$STATE" 2>/dev/null || echo false)
+
+# All images (the tree nests folders; images carry an imgid), keep the Windows ones.
+ids=$(api '{"method":"get_img_tree"}' | jq -r '.. | objects | select(has("imgid")) | .imgid' 2>/dev/null)
+declare -A INFO
+win_ids=()
+for id in $ids; do
+  info=$(api "{\"method\":\"get_img_info\",\"id\":$id}")
+  [ "$(jq -r '.os // empty' <<<"$info")" = WinPE ] || continue
+  INFO[$id]="$info"; win_ids+=("$id")
+done
+if [ "${#win_ids[@]}" -eq 0 ]; then
+  log "no Windows ISO in iVentoy's image list yet; nothing to bind"
+fi
+
+# Default boot entry for auto mode: Windows11.iso, else the only Windows ISO.
+def_id=""
+for id in "${win_ids[@]}"; do [ "$(jq -r .path <<<"${INFO[$id]}")" = "$DEFAULT_ISO" ] && def_id="$id"; done
+[ -z "$def_id" ] && [ "${#win_ids[@]}" -eq 1 ] && def_id="${win_ids[0]}"
+
+# ---------------------------------------------------------------- plan
+calls=()   # JSON calls to make while PXE is stopped
+for id in "${win_ids[@]}"; do
+  info="${INFO[$id]}"; name=$(jq -r .path <<<"$info")
+  if [ -n "$inj" ] && [ "$(jq -r '.injection // ""' <<<"$info")" != "$inj" ]; then
+    calls+=("$(jq -cn --argjson i "$id" --arg f "$inj" '{method:"img_set_injection", id:$i, injection:$f}')|$name: injection archive")
+  fi
+  have=$(jq -c '[.auto_scripts[]? | (.path? // .script? // .) | tostring]' <<<"$info")
+  for s in "${scripts[@]}"; do
+    jq -e --arg s "$s" 'any(.[]; contains($s))' <<<"$have" >/dev/null \
+      || calls+=("$(jq -cn --argjson i "$id" --arg s "$s" '{method:"img_add_auto_script", id:$i, script:$s}')|$name: auto-install script $(basename "$s")")
+  done
+  # Scripts this container added earlier whose file is gone: unbind them.
+  for s in $(jq -r '.[]' <<<"$prev_scripts"); do
+    [ -f "$s" ] && continue
+    jq -e --arg s "$s" 'any(.[]; contains($s))' <<<"$have" >/dev/null \
+      && calls+=("$(jq -cn --argjson i "$id" --arg s "$s" '{method:"img_del_auto_script", id:$i, script:$s}')|$name: remove script $(basename "$s")")
+  done
+  nscripts=${#scripts[@]}
+  if [ "$MODE" = auto ] && [ "$id" = "$def_id" ] && [ "$nscripts" -gt 0 ]; then
+    [ "$(jq -r '.default_auto' <<<"$info")" = 1 ] || calls+=("{\"method\":\"img_set_auto_id\",\"id\":$id,\"default\":1}|$name: choose script 1 automatically")
+    [ "$(jq -r '.auto_timeout' <<<"$info")" = "$TIMEOUT" ] || calls+=("{\"method\":\"img_set_auto_timeout\",\"id\":$id,\"timeout\":$TIMEOUT}|$name: ${TIMEOUT}s script countdown")
+    [ "$(jq -r '.default' <<<"$info")" = true ] || calls+=("{\"method\":\"set_default_image\",\"id\":$id}|$name: default boot entry")
+  elif [ "$MODE" = menu ] && [ "$nscripts" -gt 0 ] && [ "$(jq -r '.default_auto' <<<"$info")" != 0 ]; then
+    calls+=("{\"method\":\"img_set_auto_id\",\"id\":$id,\"default\":0}|$name: no automatic script (menu)")
+  fi
+  # Leaving auto mode: undo the default boot entry this container set.
+  if [ "$MODE" = menu ] && [ "$prev_auto" = true ] && [ "$id" = "$def_id" ] && [ "$(jq -r '.default' <<<"$info")" = true ]; then
+    calls+=("{\"method\":\"unset_default_image\",\"id\":$id}|$name: no default boot entry (menu)")
+  fi
+done
+deft=$(api '{"method":"get_config_all"}' | jq -r '.deftimeout // empty' 2>/dev/null)
+if [ "$MODE" = auto ] && [ -n "$def_id" ] && [ "${#scripts[@]}" -gt 0 ] && [ "$deft" != "$TIMEOUT" ]; then
+  calls+=("{\"method\":\"set_default_timeout\",\"deftimeout\":$TIMEOUT}|boot menu: ${TIMEOUT}s countdown")
+elif [ "$MODE" = menu ] && [ "$prev_auto" = true ] && [ -n "$deft" ] && [ "$deft" != 0 ]; then
+  calls+=("{\"method\":\"set_default_timeout\",\"deftimeout\":0}|boot menu: no countdown (menu)")
+fi
+
+# iVentoy reads the injection archive and scripts into memory when PXE starts, so a
+# rebuilt archive (e.g. a renewed enrollment package) or an edited script only takes
+# effect after a PXE restart. Track their size+mtime to know when that's needed.
+fp=$( { [ -n "$inj" ] && stat -c '%n %s %Y' "$inj"; for s in "${scripts[@]}"; do stat -c '%n %s %Y' "$s"; done; true; } | sha256sum | cut -d' ' -f1)
+prev_fp=$(jq -r '.files // empty' "$STATE" 2>/dev/null || true)
+
+save_state(){
+  jq -cn --argjson s "$(printf '%s\n' "${scripts[@]}" | jq -R . | jq -cs 'map(select(length>0))')" \
+     --argjson a "$([ "$MODE" = auto ] && [ -n "$def_id" ] && [ "${#scripts[@]}" -gt 0 ] && echo true || echo false)" \
+     --arg f "$fp" '{scripts:$s, auto:$a, files:$f}' > "$STATE.tmp" && mv -f "$STATE.tmp" "$STATE"
+}
+
+start_pxe(){
+  local ipj
+  ipj=$(api '{"method":"sys_ip_list"}' | jq -c '[.ipv4_list[]? | select(.choose)][0] // empty' 2>/dev/null)
+  [ -n "$ipj" ] || { log "WARNING: iVentoy reported no server address; start PXE from the web UI"; return 1; }
+  ok "$(api "$(jq -c '{method:"start_server", ip, mask, gw, pool_begin, pool_end, dns_server, ip6:"", dns6:""}' <<<"$ipj")")" \
+    || { log "WARNING: iVentoy refused to start PXE; start it from the web UI"; return 1; }
+  [ "$(wait_status 120)" = running ] && log "PXE running on $(jq -r .ip <<<"$ipj")"
+}
+
+asp="${AUTO_START_PXE:-true}"; want_pxe=0; [ "${asp,,}" = true ] && want_pxe=1
+reload=0
+if [ "${#win_ids[@]}" -gt 0 ] && [ "$fp" != "$prev_fp" ] && [ "$st" = running ]; then
+  reload=1
+  [ -n "$prev_fp" ] && log "injection archive or auto-install script changed; restarting PXE so iVentoy serves the new copy"
+fi
+if [ "${#calls[@]}" -eq 0 ] && [ "$reload" = 0 ]; then
+  [ "${#win_ids[@]}" -gt 0 ] && log "iVentoy settings current (injection$([ -n "$inj" ] || echo ' none'), ${#scripts[@]} auto-install script(s), mode $MODE)"
+  save_state
+  # Auto-start failed or PXE was stopped: start it if the container is meant to.
+  [ "$st" = ready ] && [ "$want_pxe" = 1 ] && start_pxe
+  exit 0
+fi
+
+# ---------------------------------------------------------------- apply
+was_running=0
+if [ "$st" = running ]; then
+  was_running=1
+  ok "$(api '{"method":"stop_server"}')" || { log "WARNING: could not stop PXE to apply settings"; exit 1; }
+  [ "$(wait_status 60)" = ready ] || { log "WARNING: PXE did not stop; settings not applied"; exit 1; }
+fi
+fail=0
+for c in "${calls[@]}"; do
+  body="${c%%|*}"; what="${c#*|}"
+  r=$(api "$body")
+  if ok "$r"; then log "set $what"
+  else log "WARNING: could not set $what ($(jq -r '.result // "no response"' <<<"$r" 2>/dev/null))"; fail=1; fi
+done
+save_state
+if [ "$was_running" = 1 ] || [ "$want_pxe" = 1 ]; then start_pxe || fail=1; fi
+exit "$fail"

@@ -49,6 +49,14 @@
 #   AUTO_INSTALL          menu      -> menu: the boot menu waits for someone to choose.
 #                                      auto: Windows11.iso + its first script start by
 #                                      themselves after 10 s (zero-touch; wipes the disk!)
+#
+#   AUTOUNATTEND_URL      ""        -> a Schneegans unattend-generator link
+#                                      (schneegans.de/windows/unattend-generator/?...): the
+#                                      container generates /config/autoinstall/autounattend.xml
+#                                      from it (replacing a hand-placed one). Never logged.
+#   AUTOUNATTEND_AUTO_UPDATE true   -> true: regenerate at each update check (replaced only
+#                                      if the generator's output differs). false: generate
+#                                      once, and again only when the link changes
 
 CONFIG=/config
 ISO_DIR=/iso
@@ -276,6 +284,42 @@ build_inject_once() {
 
 # Quick steps first: the enrollment package (which may show a sign-in code) and the
 # injection archive, then the long Windows ISO build.
+# Answer file from a Schneegans generator link. The link holds every setting (and the
+# local admin password), so it is never logged. The download is compared with the
+# current file and only replaces it when the generator's output actually differs, so an
+# unchanged result touches nothing downstream (no archive rebuild, no PXE restart).
+build_autounattend_once() {
+  [ -n "${AUTOUNATTEND_URL:-}" ] || return 0
+  (
+    flock -n 200 || exit 0
+    url="${AUTOUNATTEND_URL//&amp;/&}"
+    out="$AUTOINSTALL_DIR/autounattend.xml"; stamp="$CONFIG/.autounattend-url"
+    cur=$(printf '%s' "$url" | sha256sum | cut -d' ' -f1)
+    au="${AUTOUNATTEND_AUTO_UPDATE:-true}"
+    if [ "${au,,}" != "true" ] && [ -f "$out" ] && [ "$(cat "$stamp" 2>/dev/null)" = "$cur" ]; then
+      log "answer file: auto-update off and the link is unchanged; keeping autounattend.xml"; exit 0
+    fi
+    if ! [[ "$url" =~ ^https://(www\.)?schneegans\.de/windows/unattend-generator/[^?]*\?.+ ]]; then
+      log "WARNING: AUTOUNATTEND_URL is not a schneegans.de unattend-generator link with settings; ignoring it"; exit 0
+    fi
+    tmp="$out.part"
+    if ! curl -fsS --max-time 60 -o "$tmp" "https://schneegans.de/windows/unattend-generator/download/?${url#*\?}" 2>/dev/null; then
+      rm -f "$tmp"; log "WARNING: answer file: the generator could not be reached; keeping the current file"; exit 0
+    fi
+    if [ "$(xmlstarlet sel -t -v 'local-name(/*)' "$tmp" 2>/dev/null)" != "unattend" ]; then
+      rm -f "$tmp"; log "WARNING: answer file: the generator returned something other than an answer file; keeping the current file"; exit 0
+    fi
+    chmod 0600 "$tmp"
+    if [ -f "$out" ] && cmp -s "$tmp" "$out"; then
+      rm -f "$tmp"; log "answer file unchanged (generator output identical)"
+    else
+      [ -f "$out" ] && log "answer file updated from the generator link" || log "answer file generated from the generator link"
+      mv -f "$tmp" "$out"
+    fi
+    echo "$cur" > "$stamp"
+  ) 200>"$CONFIG/.autounattend.lock"
+}
+
 # configure_iventoy [--refresh]: bind the archive/scripts and pick menu/auto through
 # iVentoy's web API (needs IVENTOY_WEBUI_PASSWORD; a no-op when nothing changed).
 configure_iventoy() {
@@ -285,7 +329,7 @@ configure_iventoy() {
 }
 iso_stamp() { stat -c '%s %Y' "$ISO_DIR/Windows11.iso" 2>/dev/null; }
 run_builders() {
-  build_ppkg_once; build_inject_once; configure_iventoy
+  build_autounattend_once; build_ppkg_once; build_inject_once; configure_iventoy
   local before; before=$(iso_stamp)
   build_iso_once
   # A new or rebuilt ISO: have iVentoy rescan, then bind it.

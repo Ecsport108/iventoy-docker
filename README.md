@@ -181,6 +181,17 @@ With the password set, at every start and update check the container:
 
 The API is undocumented. If a call fails, the container logs it and iVentoy keeps its current settings. Your answer file usually holds a local admin password, so keep it in appdata and out of any repository.
 
+### Answer file from a Schneegans generator link
+
+If you build your `autounattend.xml` with Christoph Schneegans' [unattend generator](https://schneegans.de/windows/unattend-generator/), you don't have to copy the file over at all. Paste the generator link into `AUTOUNATTEND_URL`. That's the address the generator's *Bookmark selection* button gives you, and the link it writes into the file's first comment.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AUTOUNATTEND_URL` | *(empty)* | Your generator link. The container generates `/config/autoinstall/autounattend.xml` from it (replacing a hand-placed one). The link holds your local admin password, so it's never logged; mask it |
+| `AUTOUNATTEND_AUTO_UPDATE` | `true` | `true`: regenerate at each update check. `false`: generate once, and again only when the link changes. **Highly recommended with `WINDOWS_ISO_AUTO_UPDATE=true`**, since a new Windows build may need the generator's newest fixes |
+
+At each check the container downloads the generator's output for your link (one request, about 66 KB) and compares it with the current file. **It only replaces the file when the output actually differs**, so an unchanged result triggers no archive rebuild and no PXE restart. If the site can't be reached or returns something that isn't an answer file, the current file stays. The generator is actively maintained and tracks new Windows releases, so regenerating picks up its fixes. The flip side: its changes reach your builds untested, the same as with the other auto-updates.
+
 ## Volumes
 
 | Container path | Contents |

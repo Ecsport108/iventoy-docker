@@ -73,7 +73,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            wimtools cabextract xmlstarlet xorriso openssl curl p7zip-full zip
+            wimtools cabextract xmlstarlet xorriso genisoimage openssl curl p7zip-full zip
 
       - name: Verify the pinned Microsoft Root CA 2011
         run: |
@@ -94,6 +94,19 @@ jobs:
             || { echo "::error::dynamic catalog not verified (fell back to the static fwlink?)"; exit 1; }
           grep -q "dry-run: would build" "$RUNNER_TEMP/dry.log" \
             || { echo "::error::builder did not resolve a Windows 11 build to make"; exit 1; }
+          grep -q "edition: Professional" "$RUNNER_TEMP/dry.log" \
+            || { echo "::error::default edition is not Pro"; exit 1; }
+
+      - name: Dry-run the Enterprise (business ESD) resolve and edition parsing
+        run: |
+          set -euo pipefail
+          bash iso-builder/winiso-build \
+            --target latest --out "$RUNNER_TEMP/out" --work "$RUNNER_TEMP/work" \
+            --ms-root iso-builder/ms-root-2011.pem --edition Enterprise --dry-run 2>&1 | tee "$RUNNER_TEMP/ent.log"
+          grep -q "CLIENTBUSINESS_VOL" "$RUNNER_TEMP/ent.log" \
+            || { echo "::error::Enterprise did not resolve to the business ESD"; exit 1; }
+          rc=0; bash iso-builder/winiso-build --target latest --out "$RUNNER_TEMP/out" --edition "Pro Ultimate" --dry-run || rc=$?
+          [ "$rc" -eq 2 ] || { echo "::error::an unknown edition was not rejected (rc=$rc)"; exit 1; }
 
       - name: Dry-run the Intel driver resolve
         run: |

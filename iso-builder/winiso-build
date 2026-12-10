@@ -17,20 +17,29 @@
 #   --delete-old     after a successful build, drop this ISO's .prev backup (keep only
 #                     the newest of this name); never touches a sibling or hand-placed ISO
 #   --lang CODE      media language (default: en-us)
+#   --edition NAME   the one Windows edition the media carries (default: Pro). Home,
+#                    Pro, Education, Pro Education, Pro for Workstations, Enterprise and
+#                    their N variants, or Home Single Language. Enterprise* comes from
+#                    Microsoft's business ESD, the rest from the consumer ESD. "all" keeps
+#                    every edition (larger ISO).
 #   --arch x64       (only x64 supported for now)
+#   --keep-build     if an ISO of the requested edition is present, keep it even when a
+#                    newer build exists (a changed edition still rebuilds)
 #   --force          rebuild even if an up-to-date ISO is already present
 #   --keep-esd       keep the downloaded ESD in --work (default: delete after build)
 #   --dry-run        resolve + decide only; download/build nothing
 #
-# Deps: curl, cabextract, xmlstarlet, wimlib-imagex (wimtools), xorriso, sha1sum/sha256sum.
+# Deps: curl, cabextract, xmlstarlet, wimlib-imagex (wimtools), genisoimage, xorriso, 7z, sha1sum/sha256sum.
 set -Eeuo pipefail
 
 # ----------------------------------------------------------------- args
 TARGET=""; OUT=""; WORK=""; LANG_CODE="en-us"; ARCH="x64"; FORCE=0; KEEP_ESD=0; DRYRUN=0
-NAME=""; DELOLD=0; MSROOT=""
+NAME=""; DELOLD=0; MSROOT=""; EDITION="Pro"; KEEPBUILD=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --target) TARGET="$2"; shift 2;;
+    --edition) EDITION="$2"; shift 2;;
+    --keep-build) KEEPBUILD=1; shift;;  # an ISO of this edition is present: keep it, whatever its build
     --out)    OUT="$2"; shift 2;;
     --work)   WORK="$2"; shift 2;;
     --lang)   LANG_CODE="$(echo "$2" | tr '[:upper:]' '[:lower:]')"; shift 2;;
@@ -61,6 +70,32 @@ resolve_ms_root(){
 }
 [ -n "$TARGET" ] && [ -n "$OUT" ] || { echo "usage: winiso-build --target <..> --out <dir>" >&2; exit 2; }
 [ "$ARCH" = "x64" ] || { echo "only --arch x64 is supported" >&2; exit 2; }
+
+# Friendly edition name -> the image's EDITIONID, and which Microsoft ESD carries it.
+# Enterprise is only in the business (volume) ESD; everything else (incl. Pro, which is
+# in both) comes from the consumer ESD, as before.
+resolve_edition(){
+  local k; k=$(echo "$1" | tr '[:upper:]' '[:lower:]' | tr -d ' _-')
+  case "$k" in
+    ""|pro|professional)                        EDID=Professional;;
+    pron|professionaln)                         EDID=ProfessionalN;;
+    home|core)                                  EDID=Core;;
+    homen|coren)                                EDID=CoreN;;
+    homesinglelanguage|coresinglelanguage)      EDID=CoreSingleLanguage;;
+    education)                                  EDID=Education;;
+    educationn)                                 EDID=EducationN;;
+    proeducation|professionaleducation)         EDID=ProfessionalEducation;;
+    proeducationn|professionaleducationn)       EDID=ProfessionalEducationN;;
+    proforworkstations|proworkstations|professionalworkstation)     EDID=ProfessionalWorkstation;;
+    pronforworkstations|proworkstationsn|professionalworkstationn)  EDID=ProfessionalWorkstationN;;
+    enterprise)                                 EDID=Enterprise;;
+    enterprisen)                                EDID=EnterpriseN;;
+    all)                                        EDID=ALL;;
+    *) echo "unknown --edition '$1' (try Pro, Home, Education, Pro Education, Pro for Workstations, Enterprise, an N variant, Home Single Language, or all)" >&2; exit 2;;
+  esac
+  case "$EDID" in Enterprise*) CHANNEL="CLIENTBUSINESS_VOL";; *) CHANNEL="CLIENTCONSUMER_RET";; esac
+}
+resolve_edition "$EDITION"
 WORK="${WORK:-$OUT/.winiso-work}"
 mkdir -p "$OUT" "$WORK"
 
@@ -104,23 +139,27 @@ fetch_catalog(){
   XML="$xml"
 }
 
-# Emit consumer x64 ESD rows for the chosen language, one per line:
+# Emit x64 ESD rows (consumer or business, per the edition) for the chosen language:
 #   FileName \t FilePath \t Sha256 \t Sha1 \t Size
 select_rows(){
   xmlstarlet sel -T -t -m '//File' \
      -v 'Architecture' -o $'\t' -v 'LanguageCode' -o $'\t' -v 'FileName' -o $'\t' \
      -v 'FilePath' -o $'\t' -v 'Sha256' -o $'\t' -v 'Sha1' -o $'\t' -v 'Size' -n "$XML" 2>/dev/null \
-  | awk -F'\t' -v L="$LANG_CODE" 'tolower($1)=="x64" && tolower($2)==L && $3 ~ /CLIENTCONSUMER_RET_x64FRE/ {
+  | awk -F'\t' -v L="$LANG_CODE" -v C="${CHANNEL}_x64FRE" 'tolower($1)=="x64" && tolower($2)==L && index($3, C) {
         print $3"\t"$4"\t"$5"\t"$6"\t"$7 }' \
   | sort -u
 }
 
 # ----------------------------------------------------------------- reconstruct
-# ESD index layout for MCT consumer media (verified at build time, see README):
+# ESD index layout for MCT media (verified at build time, see README):
 #   1 Windows Setup Media (the whole media tree minus sources\boot.wim & install.wim)
 #   2 Microsoft Windows PE      -> boot.wim:1
 #   3 Microsoft Windows Setup   -> boot.wim:2 (the bootable setup environment)
-#   4..N editions               -> install.wim (all consumer editions kept; autounattend picks Pro)
+#   4..N editions               -> install.wim (just --edition, or every one for "all")
+#
+# install.wim is a single file even when it is over 4 GiB: the ISO carries a UDF
+# filesystem (as Microsoft's own media do), so nothing is split. A split install.swm set
+# installs fine but PXE servers such as iVentoy then see only a generic WinPE disc.
 reconstruct(){
   local esd="$1" stage="$2"
   rm -rf "$stage"; mkdir -p "$stage"
@@ -132,33 +171,30 @@ reconstruct(){
   wimlib-imagex export "$esd" 2 "$stage/sources/boot.wim" --compress=LZX --boot 2>&1 | tail -n1
   wimlib-imagex export "$esd" 3 "$stage/sources/boot.wim" --compress=LZX --boot 2>&1 | tail -n1
 
-  log "building sources/install.wim (all consumer editions)"
   rm -f "$stage/sources/install.wim" "$stage/sources"/install*.swm "$stage/sources/install.esd"
-  # index 4..N are the editions; export them all into install.wim
-  local n; n=$(wimlib-imagex info "$esd" | awk -F': *' '/^Image Count/{print $2}')
-  local i
-  for i in $(seq 4 "$n"); do
-    wimlib-imagex export "$esd" "$i" "$stage/sources/install.wim" --compress=LZX 2>&1 | tail -n1
-  done
-
-  # The media filesystem is ISO 9660 (this toolchain's xorriso/libisofs cannot write UDF),
-  # so no single file may reach 4 GiB. An all-editions install.wim is larger than that, so
-  # split it into install.swm + install2.swm... (each < 4 GiB). Windows Setup auto-detects
-  # the .swm set, so the installed OS is identical -- only the on-disc packaging differs.
-  local wim="$stage/sources/install.wim" wsize
-  wsize=$(stat -c %s "$wim")
-  if [ "$wsize" -ge 4194304000 ]; then
-    log "install.wim is $((wsize/1024/1024)) MB (>= 4 GiB); splitting into install.swm parts"
-    wimlib-imagex split "$wim" "$stage/sources/install.swm" 3800 2>&1 | tail -n1
-    rm -f "$wim"
-    log "split into: $(cd "$stage/sources" && ls install*.swm | tr '\n' ' ')"
+  local n i idx have; n=$(wimlib-imagex info "$esd" | awk -F': *' '/^Image Count/{print $2}')
+  if [ "$EDID" = ALL ]; then
+    log "building sources/install.wim (all editions)"
+    for i in $(seq 4 "$n"); do
+      wimlib-imagex export "$esd" "$i" "$stage/sources/install.wim" --compress=LZX 2>&1 | tail -n1
+    done
+  else
+    idx=$(wimlib-imagex info "$esd" | awk -F': *' -v E="$EDID" '/^Index/{i=$2} /^Edition ID/ && $2==E {print i; exit}')
+    if [ -z "$idx" ]; then
+      have=$(wimlib-imagex info "$esd" | awk -F': *' '/^Edition ID/{printf "%s ", $2}')
+      die "edition $EDID is not in this ESD (it has: $have)"
+    fi
+    log "building sources/install.wim ($EDID only; ESD image $idx)"
+    wimlib-imagex export "$esd" "$idx" "$stage/sources/install.wim" --compress=LZX 2>&1 | tail -n1
   fi
+  log "install.wim: $(( $(stat -c %s "$stage/sources/install.wim") / 1024 / 1024 )) MB"
 }
 
 # Build the bootable ISO. Uses the media's own Microsoft-signed boot images (Secure Boot
 # stays intact). Prefers the no-prompt UEFI image so an unattended network boot never
-# stalls on "Press any key to boot...". ISO 9660 level 3 + Joliet/Rock Ridge; the install
-# image is kept < 4 GiB (split .swm if needed) so no UDF filesystem is required.
+# stalls on "Press any key to boot...". UDF + ISO 9660 bridge (like Microsoft's media):
+# genisoimage writes the >4 GiB install.wim whole into UDF (-allow-limited-size); the
+# ISO 9660 view records a truncated size, which Windows and iVentoy ignore (they read UDF).
 make_iso(){
   local stage="$1" out="$2" volid="$3"
   local bios="boot/etfsboot.com" efi
@@ -166,30 +202,37 @@ make_iso(){
   elif [ -f "$stage/efi/microsoft/boot/efisys.bin" ];          then efi="efi/microsoft/boot/efisys.bin"
   else die "no UEFI boot image (efisys*.bin) in the media"; fi
   [ -f "$stage/$bios" ] || die "no BIOS boot image ($bios) in the media"
-  log "packaging ISO (UEFI image: $efi)"
-  xorriso -as mkisofs \
-    -iso-level 3 -J -joliet-long -R -V "$volid" \
-    -b "$bios" -no-emul-boot -boot-load-size 8 -boot-info-table -eltorito-catalog boot/boot.cat \
+  log "packaging ISO (UDF; UEFI image: $efi)"
+  genisoimage -quiet -iso-level 3 -udf -allow-limited-size -J -joliet-long -D -N -relaxed-filenames \
+    -V "$volid" \
+    -b "$bios" -no-emul-boot -boot-load-size 8 -boot-info-table -c boot/boot.cat \
     -eltorito-alt-boot -e "$efi" -no-emul-boot \
-    -o "$out" "$stage" 2>&1 | tail -n3
+    -o "$out" "$stage" 2>&1 | grep -v 'allow-limited-size' | tail -n3 || true
+  [ -s "$out" ] || die "genisoimage produced no ISO"
 }
 
 validate_iso(){
-  local iso="$1"
+  local iso="$1" stage="$2"
   local toc; toc=$(xorriso -indev "$iso" -report_el_torito plain 2>/dev/null || true)
-  echo "$toc" | grep -qiE 'BIOS|El Torito' || log "WARN: no BIOS El Torito entry reported"
-  echo "$toc" | grep -qiE 'UEFI|EFI'       || log "WARN: no UEFI El Torito entry reported"
-  xorriso -indev "$iso" -find /sources/install.wim >/dev/null 2>&1 \
-    || xorriso -indev "$iso" -find /sources/install.swm >/dev/null 2>&1 \
-    || xorriso -indev "$iso" -find /sources/install.esd >/dev/null 2>&1 \
-    || die "ISO has no install image"
-  xorriso -indev "$iso" -find /sources/boot.wim    >/dev/null 2>&1 || die "ISO has no boot.wim"
+  grep -qE 'El Torito boot img .* BIOS ' <<< "$toc" || die "ISO has no BIOS El Torito boot entry"
+  grep -qE 'El Torito boot img .* UEFI ' <<< "$toc" || die "ISO has no UEFI El Torito boot entry"
+  # (here-strings, not pipes: grep -q exits early and would fail a pipeline under pipefail)
+  local listing; listing=$(7z l -tudf "$iso" 2>/dev/null || true)
+  grep -q '^Type = Udf' <<< "$listing" || die "ISO has no UDF filesystem"
+  xorriso -indev "$iso" -find /sources/boot.wim >/dev/null 2>&1 || die "ISO has no boot.wim"
+  # Read install.wim back out of the UDF view and compare it with what we packed:
+  # proves the >4 GiB file is whole on the disc, not just listed.
+  log "verifying install.wim inside the ISO"
+  local want got
+  want=$(sha256sum "$stage/sources/install.wim" | cut -d' ' -f1)
+  got=$(7z x -so "$iso" sources/install.wim 2>/dev/null | sha256sum | cut -d' ' -f1)
+  [ "$want" = "$got" ] || die "install.wim in the ISO does not match the staged copy"
 }
 
 # ----------------------------------------------------------------- main
 fetch_catalog
 mapfile -t ROWS < <(select_rows)
-[ "${#ROWS[@]}" -gt 0 ] || die "no consumer x64 $LANG_CODE ESD in the catalog"
+[ "${#ROWS[@]}" -gt 0 ] || die "no $CHANNEL x64 $LANG_CODE ESD in the catalog"
 # All rows share one underlying ESD; take the newest by build.
 row=$(printf '%s\n' "${ROWS[@]}" | awk -F'\t' '{
     split($1,p,"."); b=p[1]"."p[2]; print b"\t"$0 }' | sort -rV | head -n1 | cut -f2-)
@@ -198,7 +241,7 @@ SHA256=$(echo "$row" | cut -f3 | tr 'A-F' 'a-f'); SHA1=$(echo "$row" | cut -f4 |
 SIZE=$(echo "$row" | cut -f5)
 BU=$(echo "$FILE" | grep -oE '^[0-9]+\.[0-9]+'); MAJ=${BU%.*}
 REL=$(echo "$FILE" | grep -oiE '[0-9]{2}h[0-9]' | head -n1 | tr 'a-z' 'A-Z'); REL=${REL:-$(release_from_build "$MAJ")}
-log "catalog offers: $FILE  (release $REL, build $BU, $((SIZE/1024/1024)) MB)"
+log "catalog offers: $FILE  (release $REL, build $BU, $((SIZE/1024/1024)) MB); edition: $EDID"
 
 # Decide whether this target wants this release, and whether to (re)build.
 want=0
@@ -222,10 +265,16 @@ if [ -n "$NAME" ] && [ "$is_latest" = 0 ] && echo "$TARGET" | grep -q ','; then
   NAME=""
 fi
 if [ -n "$NAME" ]; then ISO="$OUT/${NAME}.iso"; else ISO="$OUT/Win11_${REL}_${ARCH}_${LANG_CODE}.iso"; fi
-SIDE="$ISO.built"   # records "<release> <build.ubr>" that produced the current file
+SIDE="$ISO.built"   # records "<release> <build.ubr> <edition>" that produced the current file
 if [ -f "$ISO" ] && [ "$FORCE" = 0 ]; then
-  read -r have_rel have_bu < "$SIDE" 2>/dev/null || { have_rel=""; have_bu=""; }
-  if [ "$is_latest" = 0 ]; then
+  read -r have_rel have_bu have_ed < "$SIDE" 2>/dev/null || { have_rel=""; have_bu=""; have_ed=""; }
+  # Older builds recorded no edition: they carried every consumer edition.
+  have_ed=${have_ed:-ALL}
+  if [ "$have_ed" != "$EDID" ]; then
+    log "present ISO carries edition '$have_ed'; '$EDID' requested; rebuilding"
+  elif [ "$KEEPBUILD" = 1 ]; then
+    log "keeping the present ISO (build ${have_bu:-unknown}, edition $EDID); not chasing newer builds"; exit 0
+  elif [ "$is_latest" = 0 ]; then
     # Pinned: preserve as-is while the file already holds this release.
     if [ "$have_rel" = "$REL" ]; then log "pinned release $REL already present (build ${have_bu:-unknown}); preserving it"; exit 0; fi
     log "fixed name holds $have_rel; target wants $REL; rebuilding"
@@ -265,13 +314,13 @@ STAGE="$WORK/stage"
 reconstruct "$ESD" "$STAGE"
 TMPISO="$WORK/.$REL.building.iso"
 make_iso "$STAGE" "$TMPISO" "WIN11_${REL}_${ARCH}"
-validate_iso "$TMPISO"
+validate_iso "$TMPISO" "$STAGE"
 
 # Atomic place. Keep the previous copy as .prev unless delete-old is set.
 if [ "$DELOLD" = 0 ] && [ -f "$ISO" ]; then mv -f "$ISO" "$ISO.prev"; fi
 mv -f "$TMPISO" "$ISO"            # rename replaces the dir entry; in-flight clients keep the old inode
-echo "$REL $BU" > "$SIDE"
-log "done: $ISO  (release $REL, build $BU, $(du -h "$ISO" | cut -f1))"
+echo "$REL $BU $EDID" > "$SIDE"
+log "done: $ISO  (release $REL, build $BU, edition $EDID, $(du -h "$ISO" | cut -f1))"
 
 # Optional: drop this ISO's backup copy so only the newest of THIS name remains.
 # Scoped to the file we just wrote -- never a sibling ISO (e.g. a frozen version)

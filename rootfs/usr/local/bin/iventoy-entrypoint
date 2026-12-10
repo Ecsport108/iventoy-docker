@@ -24,6 +24,9 @@
 #                                      Microsoft ships newer builds; false keeps the
 #                                      one first built
 #   WINDOWS_ISO_LANG      en-us     -> media language
+#   WINDOWS_ISO_EDITION   Pro       -> the one edition the ISO carries (Home, Pro,
+#                                      Education, Pro Education, Pro for Workstations,
+#                                      Enterprise, N variants, or "all")
 #
 #   RST_DRIVERS           false     -> true includes the current Intel RST/VMD
 #                                      storage drivers (all client generations) in a
@@ -227,12 +230,12 @@ build_iso_once() {
   (
     flock -n 200 || { log "ISO build already in progress; skipping this pass"; exit 0; }
     au="${WINDOWS_ISO_AUTO_UPDATE:-true}"
-    # Frozen: keep the ISO first built; don't chase newer Windows builds.
-    if [ "${au,,}" != "true" ] && [ -f "$ISO_DIR/Windows11.iso" ]; then
-      log "Windows ISO auto-update off and Windows11.iso present; keeping it"; exit 0
-    fi
     args=( --target latest --out "$ISO_DIR" --work "$CONFIG/winiso-work" --out-name Windows11 --delete-old )
     [ -n "${WINDOWS_ISO_LANG:-}" ] && args+=( --lang "$WINDOWS_ISO_LANG" )
+    args+=( --edition "${WINDOWS_ISO_EDITION:-Pro}" )
+    # Frozen: keep the ISO first built (don't chase newer Windows builds); a changed
+    # WINDOWS_ISO_EDITION still rebuilds.
+    [ "${au,,}" != "true" ] && args+=( --keep-build )
     log "ISO builder: winiso-build ${args[*]}"
     /usr/local/bin/winiso-build "${args[@]}" 2>&1 | sed -u 's/^/[winiso] /' \
       || log "WARNING: Windows ISO build failed; leaving any existing ISO in place"

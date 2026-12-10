@@ -82,24 +82,27 @@ Every check is a no-op when nothing is newer, so it's safe to run often.
 
 ## Optional: Windows 11 ISO builder (beta)
 
-A convenience feature that keeps a current, **stock** Windows 11 install ISO in your `/iso` folder automatically, so you don't download it by hand. It's **off by default**; set `WINDOWS_ISO=true` to turn it on. Microsoft's catalog only ever serves the *current* release, so there's no version to pick — just on/off, plus whether to chase newer builds.
+A convenience feature that keeps a current, **stock** Windows 11 install ISO in your `/iso` folder automatically, so you don't download it by hand. It's **off by default**; set `WINDOWS_ISO=true` to turn it on. Microsoft's catalog only ever serves the *current* release, so there's no release to pick — just on/off, whether to chase newer builds, and which edition to carry.
 
 > **Beta, best-effort, no guarantees.** It relies on undocumented Microsoft catalog behavior and may break at any Windows release. It produces *unmodified* Microsoft media — it doesn't touch the image, and you are responsible for your own Windows licensing.
 
-How it works: it asks Microsoft's own Windows Update catalog for the current consumer Windows 11 ESD, downloads it, verifies its SHA-256, and reconstructs a bootable ISO entirely in userspace (`wimlib-imagex` + `xorriso`) — keeping the media's own Microsoft-signed UEFI/BIOS boot files, so Secure Boot is unaffected. The result is always `/iso/Windows11.iso`, replaced in place (so iVentoy never needs re-binding).
+How it works: it asks Microsoft's own Windows Update catalog for the current Windows 11 ESD (consumer, or business for Enterprise), downloads it, verifies its SHA-256, and reconstructs a bootable ISO entirely in userspace (`wimlib-imagex` + `genisoimage`) — keeping the media's own Microsoft-signed UEFI/BIOS boot files, so Secure Boot is unaffected. The result is always `/iso/Windows11.iso`, replaced in place (so iVentoy never needs re-binding).
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `WINDOWS_ISO` | `false` | `true` builds `/iso/Windows11.iso` (the current release) |
 | `WINDOWS_ISO_AUTO_UPDATE` | `true` | When `WINDOWS_ISO=true`: `true` rebuilds it as Microsoft ships newer builds; `false` keeps the one first built. Only applies when the builder is on |
 | `WINDOWS_ISO_LANG` | `en-us` | Media language |
+| `WINDOWS_ISO_EDITION` | `Pro` | The one edition the ISO carries: `Pro`, `Home`, `Education`, `Pro Education`, `Pro for Workstations`, `Enterprise`, an N variant (e.g. `Pro N`), or `Home Single Language`. `all` keeps every consumer edition. Changing it rebuilds the ISO |
+
+**Edition:** the ISO carries just the edition you pick (smaller ISO, faster network installs). Pick the one your answer file installs: an answer file that selects "Windows 11 Pro" fails on a Home-only ISO. `Enterprise` editions come from Microsoft's business (volume) ESD, all others from the consumer ESD; the edition image itself is exported unmodified.
 
 Checks run on each auto-update pass — see `AUTO_UPDATE_SCHEDULE` above. A rebuild happens only when a newer build exists (and only if `WINDOWS_ISO_AUTO_UPDATE=true`).
 
 Notes:
 - `/iso` must be mapped **read-write** for this.
 - The first build downloads a multi-GB ESD and takes a while; it runs in the background, so iVentoy starts and serves immediately.
-- Because this toolchain can't write UDF, an oversized `install.wim` is split into `install.swm` parts (<4 GiB each). Windows Setup auto-detects the split set — the installed OS is identical.
+- The ISO is UDF + ISO 9660, like Microsoft's own media, so `sources/install.wim` stays one file even past 4 GiB. (Earlier versions split it into `install.swm` parts; iVentoy then saw only a generic WinPE disc, which failed to boot with `winload.efi` error `0xc00000bb`.) After packaging, the builder reads `install.wim` back out of the ISO and checks its hash.
 
 ## Optional: Windows driver-injection builder (beta)
 

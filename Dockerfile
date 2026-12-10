@@ -17,7 +17,7 @@ FROM ubuntu:24.04
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl procps \
-      wimtools cabextract xmlstarlet xorriso openssl \
+      wimtools cabextract xmlstarlet xorriso genisoimage openssl \
       p7zip-full zip jq \
  && rm -rf /var/lib/apt/lists/*
 
@@ -48,6 +48,7 @@ ENV IVENTOY_VERSION="" \
     WINDOWS_ISO=false \
     WINDOWS_ISO_AUTO_UPDATE=true \
     WINDOWS_ISO_LANG=en-us \
+    WINDOWS_ISO_EDITION=Pro \
     RST_DRIVERS=false \
     RST_DRIVERS_AUTO_UPDATE=true \
     PROVISIONING_PACKAGE=false

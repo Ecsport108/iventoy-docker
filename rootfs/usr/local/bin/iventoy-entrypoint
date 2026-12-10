@@ -117,6 +117,12 @@ install_iventoy() {
   ln -s "$CONFIG/user" "$APP/user"
   ln -s "$CONFIG/log"  "$APP/log"
   ln -s "$ISO_DIR"     "$APP/iso"
+  # Neutralize iVentoy's in-app updater. It stages an uploaded release in repo/,
+  # then stops iVentoy to swap files -- which here would stop the container (and
+  # its files would be replaced at the next start anyway). With no capabilities,
+  # root can't write to a read-only dir, so an update attempt fails at the upload,
+  # before anything is stopped. iVentoy's own files are untouched.
+  mkdir -p "$APP/repo" && chmod 0555 "$APP/repo"
   echo "$version" > "$CONFIG/.installed-version"
   prune_cache
   log "iVentoy $(cat "$APP/version.txt" 2>/dev/null || echo "$version") installed"
@@ -280,7 +286,7 @@ trap stop TERM INT
 while true; do
   if ! kill -0 "$pid" 2>/dev/null; then
     kill "$tail_pid" 2>/dev/null || true
-    die "iVentoy exited unexpectedly (an in-app update also ends up here: let this orchestrator update it instead)"
+    die "iVentoy exited unexpectedly"
   fi
   if [ -n "$next_epoch" ] && [ "$(date +%s)" -ge "$next_epoch" ]; then
     log "scheduled auto-update check"

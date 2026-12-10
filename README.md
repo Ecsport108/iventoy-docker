@@ -65,7 +65,7 @@ This image is a thin **orchestrator**: it contains no iVentoy. At start it resol
 
 Updates (iVentoy, and the optional Windows ISO / Intel drivers below) are pulled by the container itself on the schedule you set — see `AUTO_UPDATE_SCHEDULE`. A newer iVentoy is swapped in place, hash-verified, with a brief PXE restart. The container image on `ghcr.io` only carries the wrapper (entrypoint + builders), so you update it rarely, the usual Unraid way (Docker tab "apply update", the Auto Update plugin, or Appdata Backup).
 
-**Don't use iVentoy's in-app updater.** It bypasses the hash check and is undone at the next container start. The container keeps itself current instead.
+**iVentoy's in-app updater is disabled.** It can't work in a container: it stops iVentoy to swap files, which stops the container (and Unraid doesn't restart it on its own), anything it installed would be replaced at the next start anyway, and the uploaded package isn't hash-checked. So the container blocks it without modifying iVentoy: an update attempt from the web UI fails at the upload step, before anything is stopped, and iVentoy keeps running. The container keeps itself current instead (see `AUTO_UPDATE_SCHEDULE`).
 
 Settings (`config.dat`), a Pro license file, `user/` and logs are kept across updates. iVentoy's own release files are replaced each time, the same as its own updater does.
 

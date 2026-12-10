@@ -216,7 +216,7 @@ build_iso_once() {
     args=( --target latest --out "$ISO_DIR" --work "$CONFIG/winiso-work" --out-name Windows11 --delete-old )
     [ -n "${WINDOWS_ISO_LANG:-}" ] && args+=( --lang "$WINDOWS_ISO_LANG" )
     log "ISO builder: winiso-build ${args[*]}"
-    /usr/local/bin/winiso-build "${args[@]}" 2>&1 | sed 's/^/[winiso] /' \
+    /usr/local/bin/winiso-build "${args[@]}" 2>&1 | sed -u 's/^/[winiso] /' \
       || log "WARNING: Windows ISO build failed; leaving any existing ISO in place"
   ) 200>"$CONFIG/.winiso-build.lock"
 }
@@ -227,7 +227,7 @@ build_ppkg_once() {
   prov_on || return 0
   (
     flock -n 200 || { log "provisioning package step already in progress; skipping this pass"; exit 0; }
-    /usr/local/bin/ppkg-build sync --state "$PROV_DIR" --out-dir "$PROV_OUT" 2>&1 | sed 's/^/[ppkg] /'
+    /usr/local/bin/ppkg-build sync --state "$PROV_DIR" --out-dir "$PROV_OUT" 2>&1 | sed -u 's/^/[ppkg] /'
     exit "${PIPESTATUS[0]}"
   ) 200>"$CONFIG/.ppkg-build.lock"
   case $? in
@@ -256,7 +256,7 @@ build_inject_once() {
     # Generated content last, so the managed enroll.ppkg wins over a hand-placed one.
     [ "$prov" = "yes" ] && args+=( --src "$PROV_OUT" )
     log "injection builder: winject-build ${args[*]}"
-    /usr/local/bin/winject-build "${args[@]}" 2>&1 | sed 's/^/[winject] /' \
+    /usr/local/bin/winject-build "${args[@]}" 2>&1 | sed -u 's/^/[winject] /' \
       || log "WARNING: injection build failed; leaving any existing archive in place"
   ) 200>"$CONFIG/.winject-build.lock"
 }

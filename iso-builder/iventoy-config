@@ -151,7 +151,7 @@ prev_fp=$(jq -r '.files // empty' "$STATE" 2>/dev/null || true)
 save_state(){
   jq -cn --argjson s "$(printf '%s\n' "${scripts[@]}" | jq -R . | jq -cs 'map(select(length>0))')" \
      --argjson a "$([ "$MODE" = auto ] && [ -n "$def_id" ] && [ "${#scripts[@]}" -gt 0 ] && echo true || echo false)" \
-     --arg f "$fp" '{scripts:$s, auto:$a, files:$f}' > "$STATE.tmp" && mv -f "$STATE.tmp" "$STATE"
+     --arg f "$([ "${#win_ids[@]}" -gt 0 ] && echo "$fp" || echo "$prev_fp")" '{scripts:$s, auto:$a, files:$f}' > "$STATE.tmp" && mv -f "$STATE.tmp" "$STATE"
 }
 
 start_pxe(){

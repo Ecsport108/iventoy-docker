@@ -94,16 +94,19 @@ pack(){
   done < <(find "$stage" -type f -print0)
   [ "$hits" -eq 3 ] || die "pack: template should hold the token in 3 files, found $hits"
 
-  local part="$out.part.$$"
+  mkdir -p "$(dirname "$out")" || die "pack: cannot create $(dirname "$out")"
+  local part="$out.part.$$" wlog="$stage.log"
   rm -f "$part"
-  wimlib-imagex capture "$stage" "$part" enroll --compress=XPRESS --chunk-size=32768 \
+  if ! wimlib-imagex capture "$stage" "$part" enroll --compress=XPRESS --chunk-size=32768 \
     --image-property "VERSION=1.0" --image-property "ALTITUDE=2000" --image-property "RESETCLEAR=0" \
     --image-property "PACKAGEID={$pid}" \
     --image-property "NOTES=Source=CLI;;TargetSkus=Invalid;EncryptPackage=False;SignPackage=False;PackageID=$pid;" \
-    >/dev/null 2>&1 || { rm -f "$part"; die "pack: wimlib capture failed"; }
+    >"$wlog" 2>&1; then
+    rm -f "$part"; log "wimlib: $(tail -n 3 "$wlog" | tr '\r\n' '  ')"; rm -f "$wlog"; die "pack: wimlib capture failed"
+  fi
+  rm -f "$wlog"
   wimlib-imagex info "$part" --xml 2>/dev/null | tr -d '\000' | grep "<PACKAGEID>{$pid}</PACKAGEID>" >/dev/null \
     || { rm -f "$part"; die "pack: built package is missing its identity"; }
-  mkdir -p "$(dirname "$out")"
   chmod 0644 "$part"   # iVentoy/winject only need to read it
   mv -f "$part" "$out"
 }
@@ -202,9 +205,38 @@ refresh(){
   return 0
 }
 
-# mint LIFETIME_DAYS OUTFILE -> request a bulk token, build the package, record its state
+# mint LIFETIME_DAYS RENEW_DAYS OUTFILE -> get a bulk token (reusing one issued earlier
+# whose package build failed), build the package, record its state
 mint(){
-  local days="$1" out="$2" pid exp body resp state flow data i upn bprt="$STATE/.bprt" hdr="$STATE/.hdr"
+  local days="$1" renew="$2" out="$3"
+  local pending="$STATE/pending.json" bprt="$STATE/.bprt" pleft
+  # Every issued token creates a package_ account, so a token whose build failed is kept
+  # (pending.json) and reused rather than requesting another.
+  if [ -f "$pending" ]; then
+    pleft=$(( ( $(date -u -d "$(jq -r .expires "$pending") 00:00" +%s 2>/dev/null || echo 0) - $(date -u +%s) ) / 86400 ))
+    if [ "$(jq -r '.tid // empty' "$pending")" = "$(cred_get tid)" ] && [ "$pleft" -gt "$renew" ]; then
+      log "reusing the bulk token issued earlier ($(jq -r .account "$pending"))"
+    else
+      rm -f "$pending"
+    fi
+  fi
+  [ -f "$pending" ] || request_token "$days" "$pending" || return 1
+
+  jq -r '.bprt' "$pending" | atomic_write "$bprt"
+  if ! ( pack --template "$TEMPLATE" --bprt-file "$bprt" --package-id "$(jq -r .package_id "$pending")" --out "$out" ); then
+    rm -f "$bprt"; log "package build failed; the issued token is kept and reused next time"; return 1
+  fi
+  rm -f "$bprt"
+  jq -c --arg c "$(date -u +%FT%TZ)" '{package_id, account, expires, created: $c, tid}' "$pending" | atomic_write "$PKGJSON"
+  chmod 0644 "$PKGJSON"
+  rm -f "$pending"
+  log "new enrollment package built: account $(jq -r .account "$PKGJSON"), token expires $(jq -r .expires "$PKGJSON")"
+}
+
+# request_token LIFETIME_DAYS PENDINGFILE -> ask Entra for a bulk token; saves it with its
+# package id, account and expiry to PENDINGFILE (mode 600)
+request_token(){
+  local days="$1" pending="$2" pid exp body resp state flow data i upn hdr="$STATE/.hdr"
   pid=$(cat /proc/sys/kernel/random/uuid)
   exp=$(date -u -d "+$days days" +%m/%d/%Y)
   printf 'Authorization: Bearer %s\n' "$(cat "$AT")" > "$hdr"
@@ -231,17 +263,10 @@ mint(){
     log "bulk token request failed: $(jq -r '.error_description // .error // "no token returned"' <<<"$data" | head -c 300)"
     return 1
   fi
-  jq -r '.refresh_token' <<<"$data" | atomic_write "$bprt"
   upn=$(jq -r '.id_token // empty' <<<"$data" | jwt_payload | jq -r '.upn // empty' 2>/dev/null || true)
-  if ! ( pack --template "$TEMPLATE" --bprt-file "$bprt" --package-id "$pid" --out "$out" ); then
-    rm -f "$bprt"; return 1
-  fi
-  rm -f "$bprt"
-  jq -cn --arg p "$pid" --arg a "${upn:-package_$pid}" --arg e "$(date -u -d "+$days days" +%F)" \
-     --arg c "$(date -u +%FT%TZ)" --arg t "$(cred_get tid)" \
-     '{package_id: $p, account: $a, expires: $e, created: $c, tid: $t}' | atomic_write "$PKGJSON"
-  chmod 0644 "$PKGJSON"
-  log "new enrollment package built: account ${upn:-package_$pid}, token expires $(jq -r .expires "$PKGJSON")"
+  jq -c --arg p "$pid" --arg a "${upn:-package_$pid}" --arg e "$(date -u -d "+$days days" +%F)" --arg t "$(cred_get tid)" \
+     '{bprt: .refresh_token, package_id: $p, account: $a, expires: $e, tid: $t}' <<<"$data" | atomic_write "$pending"
+  log "bulk token issued: account ${upn:-package_$pid}, expires $(jq -r .expires "$pending")"
 }
 
 # ----------------------------------------------------------------- sync
@@ -293,7 +318,7 @@ sync(){
   fi
   if [ "$have" = yes ]; then log "renewing the enrollment package ($left days left on the current token)"
   else log "building the enrollment package"; fi
-  if mint "$life" "$out"; then rm -f "$AT"; return 0; fi
+  if mint "$life" "$renew" "$out"; then rm -f "$AT"; return 0; fi
   rm -f "$AT"
   if [ "$have" = yes ] && [ "$left" -gt 0 ]; then log "keeping the current package for now"; return 0; fi
   return 1

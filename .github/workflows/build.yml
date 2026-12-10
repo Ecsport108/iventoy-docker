@@ -122,7 +122,8 @@ jobs:
           printf 'DUMMY.BULK-TOKEN_for_ci.0123456789' > "$d/bprt"
           pid=0f0e0d0c-0b0a-4909-8807-060504030201
           bash iso-builder/ppkg-build pack --template iso-builder/ppkg-template \
-            --bprt-file "$d/bprt" --package-id "$pid" --out "$d/enroll.ppkg"
+            --bprt-file "$d/bprt" --package-id "$pid" --out "$d/new/dir/enroll.ppkg"   # out dir must be created
+          mv "$d/new/dir/enroll.ppkg" "$d/enroll.ppkg"
           wimlib-imagex info "$d/enroll.ppkg" --xml | tr -d '\000' | grep -q "<PACKAGEID>{$pid}</PACKAGEID>"
           wimlib-imagex apply "$d/enroll.ppkg" 1 "$d/x" >/dev/null
           n=$(grep -rl 'DUMMY.BULK-TOKEN_for_ci.0123456789' "$d/x" | wc -l)

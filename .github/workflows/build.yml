@@ -102,3 +102,61 @@ jobs:
             --out "$RUNNER_TEMP/inj" --work "$RUNNER_TEMP/injwork" --dry-run 2>&1 | tee "$RUNNER_TEMP/inj.log"
           grep -q "driver page 849936 -> bucket" "$RUNNER_TEMP/inj.log" \
             || { echo "::error::Intel driver page 849936 did not resolve to a download bucket (Intel changed their CDN?)"; exit 1; }
+
+  # Enrollment-package builder: build a .ppkg on Linux from the template with a dummy
+  # token, then have Windows itself parse it. Catches template/format regressions
+  # without touching any tenant. Monitoring only -- it does not gate the image.
+  ppkg-pack:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install builder dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends wimtools jq zip unzip p7zip-full
+
+      - name: Pack a dummy package and check its contents
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/ppkg"; mkdir -p "$d"
+          printf 'DUMMY.BULK-TOKEN_for_ci.0123456789' > "$d/bprt"
+          pid=0f0e0d0c-0b0a-4909-8807-060504030201
+          bash iso-builder/ppkg-build pack --template iso-builder/ppkg-template \
+            --bprt-file "$d/bprt" --package-id "$pid" --out "$d/enroll.ppkg"
+          wimlib-imagex info "$d/enroll.ppkg" --xml | tr -d '\000' | grep -q "<PACKAGEID>{$pid}</PACKAGEID>"
+          wimlib-imagex apply "$d/enroll.ppkg" 1 "$d/x" >/dev/null
+          n=$(grep -rl 'DUMMY.BULK-TOKEN_for_ci.0123456789' "$d/x" | wc -l)
+          [ "$n" -eq 3 ] || { echo "::error::token found in $n files, expected 3"; exit 1; }
+          ! grep -rq '@@' "$d/x" || { echo "::error::unreplaced placeholder in package"; exit 1; }
+          # The injection builder merges several content folders, later ones winning.
+          mkdir -p "$d/a" "$d/b/\$OEM\$/\$\$/Setup/Scripts"
+          echo custom > "$d/a/autounattend.xml"
+          cp "$d/enroll.ppkg" "$d/b/\$OEM\$/\$\$/Setup/Scripts/enroll.ppkg"
+          bash iso-builder/winject-build --out "$d/inj" --no-drivers --src "$d/a" --src "$d/b"
+          unzip -l "$d/inj/injection.zip" | grep -q 'Setup/Scripts/enroll.ppkg'
+          unzip -l "$d/inj/injection.zip" | grep -q 'autounattend.xml'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dummy-ppkg
+          path: ${{ runner.temp }}/ppkg/enroll.ppkg
+
+  ppkg-windows-parse:
+    needs: ppkg-pack
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dummy-ppkg
+
+      - name: Windows reads the Linux-built package
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command Get-ProvisioningPackage -ErrorAction SilentlyContinue)) {
+            Write-Output "::warning::Get-ProvisioningPackage is not available on this runner; skipping"
+            exit 0
+          }
+          $p = Get-ProvisioningPackage -PackagePath (Resolve-Path .\enroll.ppkg)
+          $p | Format-List PackageId, PackageName, Version, OwnerType, Altitude
+          if ($p.PackageId -ne '0f0e0d0c-0b0a-4909-8807-060504030201') { throw "unexpected PackageId $($p.PackageId)" }

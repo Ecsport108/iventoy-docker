@@ -1,0 +1,307 @@
+#!/usr/bin/env bash
+# ppkg-build -- keep a current Windows provisioning package (enroll.ppkg) that bulk-joins
+# devices to Microsoft Entra ID (and so auto-enrolls them in Intune), without Windows
+# Configuration Designer and without a Global Administrator.
+#
+# BETA / best-effort: the bulk-token request uses the same undocumented Entra endpoint
+# Windows Configuration Designer uses (login.microsoftonline.com/webapp/bulkaadjtoken).
+# Microsoft can change it at any time; when it fails, the current package is kept.
+#
+#   ppkg-build sync --state DIR --out-dir DIR [options]
+#       Sign in once (device code, as a Device Enrollment Manager / Cloud Device
+#       Administrator account), keep that sign-in alive, and (re)build enroll.ppkg into
+#       <out-dir>/$OEM$/$$/Setup/Scripts/ whenever it is missing or near expiry.
+#       Exit: 0 package current, 2 waiting for sign-in (no package yet), 1 error.
+#   ppkg-build pack --bprt-file FILE --package-id GUID --out FILE [--template DIR]
+#       Build a .ppkg from the template and a bulk token (no network). Used by sync; also
+#       handy for testing with a dummy token.
+#
+# Options (sync):
+#   --template DIR        package template (default /usr/local/share/ppkg-template)
+#   --lifetime-days N     requested bulk-token lifetime (default 90; Entra rejects ~180)
+#   --renew-days N        renew when the token expires within N days (default 30)
+#   --signin-wait SEC     how long to wait for a pending device-code sign-in (default 900)
+#
+# How it works: a .ppkg is a plain WIM (XPRESS) holding a handful of XML files; the bulk
+# token appears in three of them, and Windows reads the package identity from the WIM's
+# image properties (PACKAGEID, VERSION, ALTITUDE, ...). The template is a byte-exact copy
+# of what Windows Configuration Designer writes for "Accounts/Azure" (Authority + BPRT)
+# with placeholders for the token and package id.
+#
+# Secrets: tokens are never logged or put on a command line; they live only in files
+# under --state (mode 600). The sign-in is refused for Global Administrators and
+# requires the Cloud Device Administrator role.
+#
+# Deps: curl, jq, wimlib-imagex (wimtools), base64, date.
+set -Eeuo pipefail
+umask 077
+
+log(){ echo "[ppkg $(date -u +%H:%M:%S)] $*" >&2; }
+die(){ echo "[ppkg] ERROR: $*" >&2; exit 1; }
+
+CLIENT_ID="1b730954-1685-4b74-9bfd-dac224a7b894"   # public Microsoft client used by WCD-style tooling
+AUTH="https://login.microsoftonline.com/organizations/oauth2/v2.0"
+BULK="https://login.microsoftonline.com/webapp/bulkaadjtoken"
+SCOPE="urn:ms-drs:enterpriseregistration.windows.net/.default offline_access openid profile"
+ROLE_GA="62e90394-69f5-4237-9190-012177145e10"      # Global Administrator (refused)
+ROLE_CDA="7698a772-787b-4ac8-901f-60d6b08affd2"     # Cloud Device Administrator (required)
+PPKG_REL='$OEM$/$$/Setup/Scripts/enroll.ppkg'
+
+for t in curl jq wimlib-imagex base64; do command -v "$t" >/dev/null 2>&1 || die "missing dependency: $t"; done
+
+# ----------------------------------------------------------------- helpers
+jwt_payload(){  # JWT on stdin -> decoded payload JSON on stdout
+  local p; p=$(cut -d. -f2 | tr '_-' '/+'); while (( ${#p} % 4 )); do p+="="; done
+  base64 -d <<<"$p" 2>/dev/null
+}
+atomic_write(){  # atomic_write FILE  (content on stdin)
+  local tmp="$1.tmp.$$"; cat > "$tmp" && mv -f "$tmp" "$1"
+}
+post_form(){  # post_form URL FORMFILE -> response body (HTTP errors are returned, not fatal)
+  curl -sS --max-time 30 -X POST --data @"$2" "$1"
+}
+urlenc(){ jq -rn --arg v "$1" '$v|@uri'; }
+
+# ----------------------------------------------------------------- pack
+pack(){
+  local tmpl="/usr/local/share/ppkg-template" bprt_file="" pid="" out=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --template)   tmpl="$2"; shift 2;;
+      --bprt-file)  bprt_file="$2"; shift 2;;
+      --package-id) pid="$2"; shift 2;;
+      --out)        out="$2"; shift 2;;
+      *) die "pack: unknown arg: $1";;
+    esac
+  done
+  [ -d "$tmpl" ] && [ -f "$bprt_file" ] && [ -n "$out" ] || die "pack: need --template DIR, --bprt-file FILE, --out FILE"
+  [[ "$pid" =~ ^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$ ]] || die "pack: --package-id must be a GUID"
+  local tok; tok=$(tr -d '\r\n' < "$bprt_file")
+  # A bulk token is a JWE/refresh-token string; anything else would need XML escaping.
+  [[ "$tok" =~ ^[A-Za-z0-9._~+/=-]+$ ]] || die "pack: bulk token has unexpected characters"
+
+  local stage; stage=$(mktemp -d)
+  # shellcheck disable=SC2064
+  trap "rm -rf '$stage'" EXIT   # pack always runs as its own process or subshell
+  cp -a "$tmpl"/. "$stage"/
+  local f content hits=0
+  while IFS= read -r -d '' f; do
+    content=$(cat "$f"; printf x); content="${content%x}"   # keep trailing CR/LF exactly
+    [[ "$content" == *@@BPRT@@* ]] && hits=$((hits+1))
+    content="${content//@@BPRT@@/$tok}"
+    content="${content//@@PACKAGE_ID@@/$pid}"
+    printf '%s' "$content" > "$f"
+  done < <(find "$stage" -type f -print0)
+  [ "$hits" -eq 3 ] || die "pack: template should hold the token in 3 files, found $hits"
+
+  local part="$out.part.$$"
+  rm -f "$part"
+  wimlib-imagex capture "$stage" "$part" enroll --compress=XPRESS --chunk-size=32768 \
+    --image-property "VERSION=1.0" --image-property "ALTITUDE=2000" --image-property "RESETCLEAR=0" \
+    --image-property "PACKAGEID={$pid}" \
+    --image-property "NOTES=Source=CLI;;TargetSkus=Invalid;EncryptPackage=False;SignPackage=False;PackageID=$pid;" \
+    >/dev/null 2>&1 || { rm -f "$part"; die "pack: wimlib capture failed"; }
+  wimlib-imagex info "$part" --xml 2>/dev/null | tr -d '\000' | grep "<PACKAGEID>{$pid}</PACKAGEID>" >/dev/null \
+    || { rm -f "$part"; die "pack: built package is missing its identity"; }
+  mkdir -p "$(dirname "$out")"
+  chmod 0644 "$part"   # iVentoy/winject only need to read it
+  mv -f "$part" "$out"
+}
+
+# ----------------------------------------------------------------- sign-in state
+STATE=""; CRED=""; AT=""; PKGJSON=""
+cred_get(){ jq -r --arg k "$1" '.[$k] // empty' "$CRED" 2>/dev/null; }
+
+# check_claims ACCESS_TOKEN_FILE -> 0 ok; refuses Global Admin, requires Cloud Device Admin.
+check_claims(){
+  local claims upn
+  claims=$(jwt_payload < "$1") || { log "could not read the sign-in token"; return 1; }
+  upn=$(jq -r '.upn // .unique_name // "?"' <<<"$claims")
+  if jq -e --arg r "$ROLE_GA" '(.wids // []) | index($r)' <<<"$claims" >/dev/null; then
+    log "REFUSED: $upn is a Global Administrator. Sign in with a dedicated Device Enrollment"
+    log "  Manager account that holds Cloud Device Administrator and no tenant-wide admin role."
+    return 3
+  fi
+  if ! jq -e --arg r "$ROLE_CDA" '(.wids // []) | index($r)' <<<"$claims" >/dev/null; then
+    log "REFUSED: $upn does not hold the Cloud Device Administrator role, which Entra requires"
+    log "  to create bulk enrollment tokens. Assign it (Entra > Roles), then sign in again."
+    return 3
+  fi
+  jq -c '{upn: (.upn // .unique_name), tid: .tid}' <<<"$claims"
+}
+
+# save_tokens RESPONSE_FILE CLAIMS_JSON -> persist the (rotated) refresh token + access token
+save_tokens(){
+  jq -r '.access_token' "$1" | atomic_write "$AT"
+  # Entra rotates the refresh token on every use; keep the previous one if none came back.
+  local old=""; [ -f "$CRED" ] && old=$(cred_get refresh_token)
+  jq -c --argjson c "$2" --arg t "$(date -u +%FT%TZ)" --arg old "$old" \
+     '{refresh_token: (.refresh_token // $old), upn: $c.upn, tid: $c.tid, saved: $t}' "$1" | atomic_write "$CRED"
+}
+
+# signin WAIT_SECONDS -> 0 signed in; 2 not (yet); 3 refused
+signin(){
+  local wait="$1" form="$STATE/.form" resp="$STATE/.resp" dc code msg interval expires deadline claims rc
+  printf 'client_id=%s&scope=%s' "$CLIENT_ID" "$(urlenc "$SCOPE")" > "$form"
+  dc=$(post_form "$AUTH/devicecode" "$form") || { log "sign-in: Entra unreachable"; return 2; }
+  code=$(jq -r '.device_code // empty' <<<"$dc")
+  [ -n "$code" ] || { log "sign-in: Entra refused the device-code request: $(jq -r '.error_description // .error // "unknown"' <<<"$dc" | head -c 300)"; return 2; }
+  msg=$(jq -r '.message' <<<"$dc"); interval=$(jq -r '.interval // 5' <<<"$dc"); expires=$(jq -r '.expires_in // 900' <<<"$dc")
+  [ "$wait" -lt "$expires" ] && expires="$wait"
+  log "=================================================================================="
+  log "PROVISIONING PACKAGE: one-time sign-in needed."
+  log "  $msg"
+  log "  Sign in as your Device Enrollment Manager account (Cloud Device Administrator)."
+  log "  Global Administrator accounts are refused. This code expires in $((expires/60)) min."
+  log "=================================================================================="
+  deadline=$(( $(date +%s) + expires ))
+  printf 'grant_type=%s&client_id=%s&device_code=%s' \
+    "$(urlenc 'urn:ietf:params:oauth:grant-type:device_code')" "$CLIENT_ID" "$(urlenc "$code")" > "$form"
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    sleep "$interval"
+    post_form "$AUTH/token" "$form" > "$resp" 2>/dev/null || continue
+    case "$(jq -r '.error // empty' "$resp" 2>/dev/null || echo bad_response)" in
+      authorization_pending|bad_response) continue;;
+      slow_down) interval=$((interval+5)); continue;;
+      "") ;;
+      *) log "sign-in failed: $(jq -r '.error_description // .error' "$resp" | head -c 300)"; rm -f "$form" "$resp"; return 2;;
+    esac
+    jq -r '.access_token' "$resp" > "$AT.check"
+    rc=0; claims=$(check_claims "$AT.check") || rc=$?
+    rm -f "$AT.check"
+    if [ "$rc" -ne 0 ]; then rm -f "$form" "$resp"; return 3; fi
+    save_tokens "$resp" "$claims"; rm -f "$form" "$resp"
+    log "signed in as $(cred_get upn); the container keeps this sign-in alive from now on"
+    return 0
+  done
+  rm -f "$form" "$resp"
+  log "sign-in code expired unused; a new one will be shown on the next check"
+  return 2
+}
+
+# refresh -> 0 fresh access token in $AT; 2 sign-in gone (re-sign-in needed); 1 transient
+refresh(){
+  local form="$STATE/.form" resp="$STATE/.resp" err claims rc
+  printf 'grant_type=refresh_token&client_id=%s&scope=%s&refresh_token=' "$CLIENT_ID" "$(urlenc "$SCOPE")" > "$form"
+  cred_get refresh_token | tr -d '\n' | jq -sRr '@uri' >> "$form"
+  if ! post_form "$AUTH/token" "$form" > "$resp" 2>/dev/null; then rm -f "$form" "$resp"; log "Entra unreachable; keeping the current package"; return 1; fi
+  rm -f "$form"
+  err=$(jq -r '.error // empty' "$resp" 2>/dev/null || echo parse)
+  if [ -n "$err" ]; then
+    log "stored sign-in no longer valid ($err: $(jq -r '.error_description // ""' "$resp" 2>/dev/null | head -c 200))"
+    rm -f "$resp"
+    case "$err" in invalid_grant|interaction_required|invalid_client|unauthorized_client) rm -f "$CRED" "$AT"; return 2;; esac
+    return 1
+  fi
+  jq -r '.access_token' "$resp" > "$AT.check"
+  rc=0; claims=$(check_claims "$AT.check") || rc=$?
+  rm -f "$AT.check"
+  # Roles can change after the first sign-in: a now-Global-Admin account is dropped.
+  if [ "$rc" -ne 0 ]; then rm -f "$resp" "$CRED" "$AT"; return 2; fi
+  save_tokens "$resp" "$claims"; rm -f "$resp"
+  return 0
+}
+
+# mint LIFETIME_DAYS OUTFILE -> request a bulk token, build the package, record its state
+mint(){
+  local days="$1" out="$2" pid exp body resp state flow data i upn bprt="$STATE/.bprt" hdr="$STATE/.hdr"
+  pid=$(cat /proc/sys/kernel/random/uuid)
+  exp=$(date -u -d "+$days days" +%m/%d/%Y)
+  printf 'Authorization: Bearer %s\n' "$(cat "$AT")" > "$hdr"
+  body=$(jq -cn --arg p "$pid" --arg e "$exp" '{pid: $p, name: ("package_" + $p), exp: $e}')
+  resp=$(curl -sS --max-time 30 -H @"$hdr" -H 'Content-Type: application/json; charset=utf-8' \
+         --data "$body" "$BULK/begin") || { rm -f "$hdr"; log "bulk token request: Entra unreachable"; return 1; }
+  state=$(jq -r '.state // empty' <<<"$resp" 2>/dev/null || true)
+  if [[ "$state" == *rror* ]] || [ -z "$(jq -r '.flowToken // empty' <<<"$resp" 2>/dev/null)" ]; then
+    rm -f "$hdr"
+    log "bulk token request refused: $(jq -r '(.resultData // "{}" | fromjson | .error_description) // .state // "unexpected response"' <<<"$resp" 2>/dev/null | head -c 300)"
+    return 1
+  fi
+  flow=$(jq -r '.flowToken' <<<"$resp")
+  data=""
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    resp=$(curl -sS --max-time 30 -H @"$hdr" -G --data-urlencode "flowToken=$flow" "$BULK/poll") || resp=""
+    data=$(jq -r '.resultData // empty' <<<"$resp" 2>/dev/null || true)
+    [ -n "$data" ] && break
+    sleep 2
+  done
+  rm -f "$hdr"
+  [ -n "$data" ] || { log "bulk token request: no result from Entra"; return 1; }
+  if [ -z "$(jq -r '.refresh_token // empty' <<<"$data")" ]; then
+    log "bulk token request failed: $(jq -r '.error_description // .error // "no token returned"' <<<"$data" | head -c 300)"
+    return 1
+  fi
+  jq -r '.refresh_token' <<<"$data" | atomic_write "$bprt"
+  upn=$(jq -r '.id_token // empty' <<<"$data" | jwt_payload | jq -r '.upn // empty' 2>/dev/null || true)
+  if ! ( pack --template "$TEMPLATE" --bprt-file "$bprt" --package-id "$pid" --out "$out" ); then
+    rm -f "$bprt"; return 1
+  fi
+  rm -f "$bprt"
+  jq -cn --arg p "$pid" --arg a "${upn:-package_$pid}" --arg e "$(date -u -d "+$days days" +%F)" \
+     --arg c "$(date -u +%FT%TZ)" --arg t "$(cred_get tid)" \
+     '{package_id: $p, account: $a, expires: $e, created: $c, tid: $t}' | atomic_write "$PKGJSON"
+  chmod 0644 "$PKGJSON"
+  log "new enrollment package built: account ${upn:-package_$pid}, token expires $(jq -r .expires "$PKGJSON")"
+}
+
+# ----------------------------------------------------------------- sync
+sync(){
+  local out_dir="" life=90 renew=30 wait=900
+  TEMPLATE="/usr/local/share/ppkg-template"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --state)         STATE="$2"; shift 2;;
+      --out-dir)       out_dir="$2"; shift 2;;
+      --template)      TEMPLATE="$2"; shift 2;;
+      --lifetime-days) life="$2"; shift 2;;
+      --renew-days)    renew="$2"; shift 2;;
+      --signin-wait)   wait="$2"; shift 2;;
+      *) die "sync: unknown arg: $1";;
+    esac
+  done
+  [ -n "$STATE" ] && [ -n "$out_dir" ] || die "sync: need --state DIR and --out-dir DIR"
+  [ -d "$TEMPLATE" ] || die "sync: template '$TEMPLATE' not found"
+  mkdir -p "$STATE"; chmod 0700 "$STATE"
+  CRED="$STATE/credential.json"; AT="$STATE/.access_token"; PKGJSON="$STATE/package.json"
+  local out="$out_dir/$PPKG_REL" have=no left=-1 rc
+  if [ -f "$out" ] && [ -f "$PKGJSON" ]; then
+    have=yes
+    left=$(( ( $(date -u -d "$(jq -r .expires "$PKGJSON") 00:00" +%s) - $(date -u +%s) ) / 86400 ))
+  fi
+
+  # 1. Make sure there's a live sign-in (renewing it also keeps it from going stale).
+  rc=0
+  if [ -f "$CRED" ]; then refresh || rc=$?; else rc=2; fi
+  if [ "$rc" -eq 2 ]; then
+    signin "$wait" || rc=$?
+    [ -f "$CRED" ] && rc=0
+  fi
+  if [ "$rc" -ne 0 ]; then
+    if [ "$have" = yes ] && [ "$left" -gt 0 ]; then
+      log "keeping the current package (token expires $(jq -r .expires "$PKGJSON"), $left days left)"
+      [ "$left" -le "$renew" ] && log "WARNING: it can't be renewed until the sign-in above is completed"
+      return 0
+    fi
+    [ "$have" = yes ] && { log "WARNING: the current package's token has EXPIRED; new devices will not join Entra"; rm -f "$out"; }
+    return 2
+  fi
+
+  # 2. Renew the package if it's missing, near expiry, or from a different tenant.
+  if [ "$have" = yes ] && [ "$left" -gt "$renew" ] && [ "$(jq -r '.tid // empty' "$PKGJSON")" = "$(cred_get tid)" ]; then
+    log "enrollment package current: $(jq -r .account "$PKGJSON"), expires $(jq -r .expires "$PKGJSON") (renews $renew days before)"
+    rm -f "$AT"; return 0
+  fi
+  if [ "$have" = yes ]; then log "renewing the enrollment package ($left days left on the current token)"
+  else log "building the enrollment package"; fi
+  if mint "$life" "$out"; then rm -f "$AT"; return 0; fi
+  rm -f "$AT"
+  if [ "$have" = yes ] && [ "$left" -gt 0 ]; then log "keeping the current package for now"; return 0; fi
+  return 1
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  sync) sync "$@";;
+  pack) pack "$@";;
+  *) die "usage: ppkg-build sync|pack [options]  (see the header of this script)";;
+esac

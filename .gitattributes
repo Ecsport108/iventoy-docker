@@ -1,1 +1,3 @@
 * text=auto eol=lf
+# Provisioning-package template: byte-exact copy of what ICD.exe writes (CRLF + BOM).
+iso-builder/ppkg-template/** -text

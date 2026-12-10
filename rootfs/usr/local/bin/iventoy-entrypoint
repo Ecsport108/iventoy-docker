@@ -33,6 +33,13 @@
 #                                      Intel drivers; false keeps those first pulled
 #   (any files you drop in /config/injection/custom/ are merged into the archive;
 #    with files present the archive is built even when RST_DRIVERS=false)
+#
+#   PROVISIONING_PACKAGE  false     -> true keeps a current enroll.ppkg (bulk Entra join +
+#                                      Intune enrollment) in the injection archive at
+#                                      $OEM$\$$\Setup\Scripts\enroll.ppkg. One-time sign-in:
+#                                      the container log shows a device code; sign in as a
+#                                      Device Enrollment Manager (Cloud Device Administrator,
+#                                      never a Global Admin). It then renews on its own.
 
 CONFIG=/config
 ISO_DIR=/iso
@@ -42,6 +49,8 @@ PIDFILE=/var/run/iventoy.pid
 REPO=ventoy/PXE
 INJECT_OUT="$CONFIG/injection"
 INJECT_SRC="$CONFIG/injection/custom"
+PROV_DIR="$CONFIG/provisioning"          # sign-in + package state (secrets, mode 700)
+PROV_OUT="$PROV_DIR/inject"              # generated injection content ($OEM$\...\enroll.ppkg)
 
 # Logs go to stderr so they never pollute a value captured with $(...).
 # Docker captures stdout and stderr alike, so the container log is unaffected.
@@ -212,12 +221,28 @@ build_iso_once() {
   ) 200>"$CONFIG/.winiso-build.lock"
 }
 
+prov_on() { local p="${PROVISIONING_PACKAGE:-false}"; [ "${p,,}" = "true" ]; }
+
+build_ppkg_once() {
+  prov_on || return 0
+  (
+    flock -n 200 || { log "provisioning package step already in progress; skipping this pass"; exit 0; }
+    /usr/local/bin/ppkg-build sync --state "$PROV_DIR" --out-dir "$PROV_OUT" 2>&1 | sed 's/^/[ppkg] /'
+    exit "${PIPESTATUS[0]}"
+  ) 200>"$CONFIG/.ppkg-build.lock"
+  case $? in
+    0|2) ;;   # 2 = waiting for the one-time sign-in (retried until done)
+    *) log "WARNING: provisioning package step failed; leaving any existing package in place";;
+  esac
+}
+
 build_inject_once() {
   local drv="${RST_DRIVERS:-false}"; drv="${drv,,}"
-  local custom=no
+  local custom=no prov=no
   [ -d "$INJECT_SRC" ] && [ -n "$(ls -A "$INJECT_SRC" 2>/dev/null)" ] && custom=yes
-  # Build the archive if drivers are wanted or there is custom content to include.
-  [ "$drv" = "true" ] || [ "$custom" = "yes" ] || return 0
+  prov_on && [ -n "$(find "$PROV_OUT" -type f 2>/dev/null | head -n1)" ] && prov=yes
+  # Build the archive if drivers are wanted or there is content to include.
+  [ "$drv" = "true" ] || [ "$custom" = "yes" ] || [ "$prov" = "yes" ] || return 0
   (
     flock -n 200 || { log "injection build already in progress; skipping this pass"; exit 0; }
     au="${RST_DRIVERS_AUTO_UPDATE:-true}"
@@ -228,13 +253,19 @@ build_inject_once() {
     args=( --out "$INJECT_OUT" --out-name injection --work "$CONFIG/winject-work" )
     [ "$drv" = "true" ] || args+=( --no-drivers )
     [ "$custom" = "yes" ] && args+=( --src "$INJECT_SRC" )
+    # Generated content last, so the managed enroll.ppkg wins over a hand-placed one.
+    [ "$prov" = "yes" ] && args+=( --src "$PROV_OUT" )
     log "injection builder: winject-build ${args[*]}"
     /usr/local/bin/winject-build "${args[@]}" 2>&1 | sed 's/^/[winject] /' \
       || log "WARNING: injection build failed; leaving any existing archive in place"
   ) 200>"$CONFIG/.winject-build.lock"
 }
 
-run_builders() { build_iso_once; build_inject_once; true; }
+# Quick steps first: the enrollment package (which may show a sign-in code) and the
+# injection archive, then the long Windows ISO build.
+run_builders() { build_ppkg_once; build_inject_once; build_iso_once; true; }
+# Until the one-time sign-in is done, retry just the enrollment steps between passes.
+prov_waiting() { prov_on && [ ! -f "$PROV_DIR/credential.json" ]; }
 
 # ---------------------------------------------------------------- schedule
 parse_schedule() {  # echoes HHMM (4 digits) for a valid time, else nothing
@@ -262,6 +293,7 @@ tail_pid=$!
 # Boot-time build pass (once), in the background so it never delays serving.
 run_builders &
 builders_pid=$!
+prov_next=$(( $(date +%s) + 960 ))   # the boot pass shows the first sign-in code, if needed
 
 sched=$(parse_schedule "${AUTO_UPDATE_SCHEDULE:-}")
 next_epoch=""
@@ -275,8 +307,10 @@ fi
 stop() {
   log "Stopping iVentoy"
   [ -n "${builders_pid:-}" ] && kill -TERM "$builders_pid" 2>/dev/null || true
+  [ -n "${prov_pid:-}" ] && kill -TERM "$prov_pid" 2>/dev/null || true
   pkill -TERM -f /usr/local/bin/winiso-build 2>/dev/null || true
   pkill -TERM -f /usr/local/bin/winject-build 2>/dev/null || true
+  pkill -TERM -f /usr/local/bin/ppkg-build 2>/dev/null || true
   stop_iventoy
   kill "$tail_pid" 2>/dev/null || true
   exit 0
@@ -295,6 +329,12 @@ while true; do
     builders_pid=$!
     next_epoch=$(next_occurrence "$sched")
     log "next auto-update: $(date -d "@$next_epoch" '+%Y-%m-%d %H:%M' 2>/dev/null)"
+  elif prov_waiting && [ "$(date +%s)" -ge "$prov_next" ] && ! kill -0 "${prov_pid:-0}" 2>/dev/null; then
+    # A code is valid for 15 min, so offer a fresh one about every 16. (The step locks
+    # keep this from colliding with a full pass that is still running.)
+    { build_ppkg_once; build_inject_once; } &
+    prov_pid=$!
+    prov_next=$(( $(date +%s) + 960 ))
   fi
   sleep 30 &
   wait $! 2>/dev/null || true

@@ -8,7 +8,7 @@
 # on the internal packing of SetupRST.exe. Either can change at any Intel release. It
 # produces *stock* Intel driver files (unmodified) plus whatever you put in --src.
 #
-#   winject-build --out <dir> --out-name <name> [--src <dir>] [options]
+#   winject-build --out <dir> --out-name <name> [--src <dir>]... [options]
 #
 # The injection archive extracts to X:\ in WinPE. Layout produced:
 #   $WinPEDriver$\rst-<id>\{iaStorVD.inf,.sys,.cat}   <- auto-pulled Intel VMD driver(s)
@@ -18,7 +18,8 @@
 # Options:
 #   --out DIR         where the finished .zip is placed (atomic move). Required.
 #   --out-name NAME   output basename (no .zip); default "injection"
-#   --src DIR         your injection content, copied into the archive root (optional but
+#   --src DIR         injection content, copied into the archive root; repeatable, later
+#                     folders win on a name clash (optional but
 #                     usually required for a real build: enroll.ppkg, $OEM$, autounattend)
 #   --work DIR        scratch dir (default: <out>/.winject-work)
 #   --pages LIST      comma-separated Intel download page IDs to pull VMD/RST drivers from.
@@ -41,13 +42,13 @@ log(){ echo "[winject $(date -u +%H:%M:%S)] $*" >&2; }
 die(){ echo "[winject] ERROR: $*" >&2; exit 1; }
 
 # ----------------------------------------------------------------- args
-OUT=""; NAME="injection"; SRC=""; WORK=""; PAGES="19755,19512,849936,920456"; EXE_NAME="SetupRST.exe"
+OUT=""; NAME="injection"; SRCS=(); WORK=""; PAGES="19755,19512,849936,920456"; EXE_NAME="SetupRST.exe"
 NODRV=0; FORCE=0; DRYRUN=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --out)      OUT="$2"; shift 2;;
     --out-name) NAME="$(echo "$2" | sed 's/\.zip$//I')"; shift 2;;
-    --src)      SRC="$2"; shift 2;;
+    --src)      SRCS+=("$2"); shift 2;;
     --work)     WORK="$2"; shift 2;;
     --pages)    PAGES="$2"; shift 2;;
     --exe-name) EXE_NAME="$2"; shift 2;;
@@ -103,9 +104,11 @@ plan_drivers(){
 fingerprint(){
   {
     [ "${#PLAN[@]}" -gt 0 ] && printf '%s\n' "${PLAN[@]}"
-    if [ -n "$SRC" ] && [ -d "$SRC" ]; then
-      ( cd "$SRC" && find . -type f -printf '%p %s %T@\n' 2>/dev/null | sort )
-    fi
+    for s in "${SRCS[@]}"; do
+      [ -d "$s" ] || continue
+      echo "src $s"
+      ( cd "$s" && find . -type f -printf '%p %s %T@\n' 2>/dev/null | sort )
+    done
     true
   } | sha256sum | cut -d' ' -f1
 }
@@ -147,18 +150,22 @@ FP=$(fingerprint)
 if [ -f "$ARCHIVE" ] && [ "$FORCE" = 0 ] && [ -f "$STATE" ] && [ "$(cat "$STATE" 2>/dev/null)" = "$FP" ]; then
   log "injection archive already current -> $ARCHIVE"; exit 0
 fi
-[ "$DRYRUN" = 0 ] || { log "dry-run: would build $ARCHIVE (drivers: ${#PLAN[@]} page(s), src: ${SRC:-none})"; exit 0; }
+[ "$DRYRUN" = 0 ] || { log "dry-run: would build $ARCHIVE (drivers: ${#PLAN[@]} page(s), src: ${SRCS[*]:-none})"; exit 0; }
 
 STAGE="$WORK/stage"; rm -rf "$STAGE"; mkdir -p "$STAGE"
 if [ "$NODRV" = 0 ]; then
   for row in "${PLAN[@]}"; do IFS='|' read -r id bucket _sig <<< "$row"; pull_and_extract "$id" "$bucket"; done
 fi
-# Merge user content at the archive root (their $OEM$, autounattend.xml, etc.)
-if [ -n "$SRC" ]; then
-  [ -d "$SRC" ] || die "--src '$SRC' is not a directory"
-  log "merging injection content from $SRC"
-  cp -a "$SRC"/. "$STAGE"/ 2>/dev/null || die "failed to copy --src content"
-fi
+# Merge content at the archive root (their $OEM$, autounattend.xml, etc.), in order:
+# a later --src overwrites a same-named file from an earlier one (and says so).
+for s in "${SRCS[@]}"; do
+  [ -d "$s" ] || die "--src '$s' is not a directory"
+  while IFS= read -r f; do
+    [ -e "$STAGE/$f" ] && log "note: $f from $s replaces an earlier copy"
+  done < <(cd "$s" && find . -type f | sed 's#^\./##')
+  log "merging injection content from $s"
+  cp -a "$s"/. "$STAGE"/ 2>/dev/null || die "failed to copy --src content from $s"
+done
 [ -n "$(ls -A "$STAGE" 2>/dev/null)" ] || die "nothing to archive (no drivers and no --src)"
 
 TMP="$WORK/.${NAME}.building.zip"; rm -f "$TMP"

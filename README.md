@@ -15,7 +15,7 @@ It's built and tested for **Unraid**. It should run on any Linux Docker host, bu
 | Capabilities | **All dropped**, except `NET_BIND_SERVICE` with host networking (none at all with a dedicated IP) | All |
 | `no-new-privileges` | Yes | No |
 | iVentoy binaries in the image | **None.** The official archive is downloaded at start and its SHA-256 verified | Bundled |
-| Updates | The container keeps the newest iVentoy (and, optionally, a current Windows ISO and Intel drivers) pulled and verified automatically | Manual, or stalled |
+| Updates | The container keeps the newest iVentoy (and, optionally, a current Windows ISO, Intel drivers and Entra enrollment package) pulled, verified or renewed automatically | Manual, or stalled |
 
 ### How it avoids privileged mode
 
@@ -109,7 +109,7 @@ For unattended Windows installs on modern Intel machines, WinPE often can't see 
 
 How it works: for each Intel generation it covers, it resolves that generation's *current* driver via Intel's `cdrdv2` content redirect, downloads `SetupRST.exe`, and extracts the `.inf/.sys/.cat` (via `7z`, twice — the driver is a zip embedded in the installer's PE). It stages those under `$WinPEDriver$\` (WinPE auto-loads anything there) and copies your custom content in at the archive root. The archive is replaced in place, so iVentoy needs no re-binding.
 
-**Custom content** goes in the appdata folder `injection/custom/` (i.e. `/config/injection/custom/` in the container). Anything there is merged into the archive — e.g. `enroll.ppkg` under `$OEM$\$$\Setup\Scripts`, an `autounattend.xml` fallback. **If that folder has files, the archive is built even when `RST_DRIVERS=false`** (a custom-only archive); with `RST_DRIVERS=true` the drivers are added too.
+**Custom content** goes in the appdata folder `injection/custom/` (i.e. `/config/injection/custom/` in the container). Anything there is merged into the archive — e.g. an `autounattend.xml` fallback, or your own `enroll.ppkg` under `$OEM$\$$\Setup\Scripts` (or let the [enrollment package option](#optional-entra-enrollment-package-beta) manage that one). **If that folder has files, the archive is built even when `RST_DRIVERS=false`** (a custom-only archive); with `RST_DRIVERS=true` the drivers are added too.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -132,6 +132,35 @@ Notes:
 - **You still bind the archive once** per Windows ISO in iVentoy's *Image Management* page. Because the filename is stable and replaced in place, iVentoy picks up new builds with no re-binding.
 - If Intel changes `SetupRST.exe`'s packing, the build fails safe — it logs and keeps the last-good archive.
 
+## Optional: Entra enrollment package (beta)
+
+Set `PROVISIONING_PACKAGE=true` and the container keeps a current **`enroll.ppkg`** in the injection archive at `$OEM$\$$\Setup\Scripts\enroll.ppkg`. That's a Windows provisioning package carrying a **bulk enrollment token**: applied on a new device (for example by your answer file's first-logon script), it joins the device to Microsoft Entra ID and, through MDM auto-enrollment, to Intune. Nobody has to run Windows Configuration Designer, and the token never lapses, because the container renews it.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PROVISIONING_PACKAGE` | `false` | `true` keeps a current bulk-enrollment `enroll.ppkg` in the injection archive (builds the archive even when `RST_DRIVERS=false`) |
+
+> **Beta, best-effort, no guarantees.** The token request uses the same **undocumented** Entra endpoint Windows Configuration Designer uses. Microsoft can change it at any time. When a renewal fails, the container keeps the current package (it stays valid until its own expiry) and says so in the log.
+
+**One-time setup.**
+
+1. **In your tenant**, create a dedicated **Device Enrollment Manager** account. Give it the **Cloud Device Administrator** role (Entra requires that role to create bulk tokens) and *no* tenant-wide admin role. Make sure it can sign in without MFA, and that accounts named `package_*` can too, because every built device joins as one of them. The usual setup: exclude the Cloud Device Administrator role, plus a dynamic group with the rule `user.userPrincipalName -startsWith "package_"`, from your MFA Conditional Access policies. *Users may join devices to Microsoft Entra* must include the `package_*` accounts (simplest: **All**), and the Intune MDM user scope must cover them too.
+2. **Start the container with `PROVISIONING_PACKAGE=true`** and watch its log. It prints a code: open `https://microsoft.com/devicelogin`, enter the code, and sign in as the enrollment account, ideally in a private browser window. **Global Administrator sign-ins are refused**, and so is any account without Cloud Device Administrator. Missed the 15-minute window? A new code appears about every 16 minutes until someone signs in.
+
+**After that it's automatic.** At every update check (container start, plus the daily `AUTO_UPDATE_SCHEDULE` time if set), the container:
+
+- renews its stored sign-in. Entra hands back a new one each time, so it never goes stale as long as the container checks at least once every 90 days.
+- requests a new **90-day** bulk token when the current one has 30 days or less left (Entra rejects lifetimes near the old 180-day maximum), builds `enroll.ppkg` from it, and rebuilds the injection archive. The archive's filename doesn't change, so iVentoy needs no re-binding.
+
+You only sign in again if the stored sign-in is revoked: the account's password is reset, its sessions are revoked, it's disabled, a policy starts forcing periodic sign-in, or the container is off for more than 90 days. The log then shows a new code, and the current package keeps working meanwhile.
+
+**Good to know.**
+
+- **Each renewal creates a new `package_<id>@yourdomain` account** in Entra (about four a year), and devices joined with that package are registered to it. The enrollment account can't delete users, so tidy up old `package_*` accounts by hand once no build still uses them. They're harmless if left.
+- **Secrets on disk:** the stored sign-in lives in `/config/provisioning/` (mode 700) and is included in your appdata backups. It can only create bulk tokens and join devices, not administer the tenant, which is why Global Admins are refused. **`injection.zip` contains the bulk token**, the same as any provisioning package, so anyone who can reach iVentoy's HTTP server can download it and join a device to your tenant. Keep PXE on a network you control.
+- **How the package is built:** a `.ppkg` is a WIM. The container fills a byte-exact copy of what Windows Configuration Designer writes for *Accounts → Azure (Authority + BPRT)* and packs it with `wimlib`. Nothing else is in the package: no device name, accounts or OOBE settings.
+- If you'd rather place your own `enroll.ppkg` under `injection/custom/`, leave this off. With it on, the managed package replaces a hand-placed one (the log notes it).
+
 ## Volumes
 
 | Container path | Contents |
@@ -141,6 +170,7 @@ Notes:
 | `/config/log` | iVentoy logs (also streamed to the container log) |
 | `/config/cache` | The verified official iVentoy archive(s) |
 | `/config/injection` | Built injection archive (`injection.zip`); `custom/` holds your custom injection content |
+| `/config/provisioning` | Enrollment-package state: the stored sign-in (secret), `package.json` (current token's account and expiry), and the generated `enroll.ppkg` |
 | `/iso` | ISO files (read-only is fine, unless the Windows ISO builder is enabled) |
 
 **Permissions.** iVentoy runs as root in the container but with **no capabilities**, so it can't bypass file permissions:

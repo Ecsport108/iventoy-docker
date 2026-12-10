@@ -1,0 +1,13 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Settings xmlns="urn:schemas-microsoft-com:windows-provisioning">
+  <Customizations>
+    <Common>
+      <Accounts>
+        <Azure>
+          <Authority>https://login.microsoftonline.com/common</Authority>
+          <BPRT>@@BPRT@@</BPRT>
+        </Azure>
+      </Accounts>
+    </Common>
+  </Customizations>
+</Settings>

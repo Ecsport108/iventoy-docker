@@ -1,0 +1,4 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<ConfigurationSource Version="1.0">
+  <ConfigurationSet Type="provxml" SettingsGroup="641c3728-5623-544a-9144-976a2dbf3ca9" Data="$(_prov)\RunTime\0__Accounts_Azure.provxml" />
+</ConfigurationSource>

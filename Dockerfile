@@ -18,7 +18,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl procps \
       wimtools cabextract xmlstarlet xorriso openssl \
-      p7zip-full zip \
+      p7zip-full zip jq \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=shim /src/nosysmount.so /usr/local/lib/nosysmount.so
@@ -30,7 +30,11 @@ COPY iso-builder/ms-root-2011.pem /usr/local/share/winiso/ms-root-2011.pem
 # Optional injection-archive builder (beta): auto-pulls the Intel VMD/RST driver and
 # merges your injection content into a WinPE injection .zip.
 COPY iso-builder/winject-build /usr/local/bin/winject-build
-RUN chmod 0755 /usr/local/bin/iventoy-entrypoint /usr/local/bin/winiso-build /usr/local/bin/winject-build
+# Optional enrollment-package builder (beta): keeps a current enroll.ppkg (bulk Entra
+# join) built from a byte-exact Windows Configuration Designer template.
+COPY iso-builder/ppkg-build /usr/local/bin/ppkg-build
+COPY iso-builder/ppkg-template/ /usr/local/share/ppkg-template/
+RUN chmod 0755 /usr/local/bin/iventoy-entrypoint /usr/local/bin/winiso-build /usr/local/bin/winject-build /usr/local/bin/ppkg-build
 
 ENV IVENTOY_VERSION="" \
     AUTO_START_PXE=true \
@@ -39,7 +43,8 @@ ENV IVENTOY_VERSION="" \
     WINDOWS_ISO_AUTO_UPDATE=true \
     WINDOWS_ISO_LANG=en-us \
     RST_DRIVERS=false \
-    RST_DRIVERS_AUTO_UPDATE=true
+    RST_DRIVERS_AUTO_UPDATE=true \
+    PROVISIONING_PACKAGE=false
 
 LABEL org.opencontainers.image.title="iVentoy (unofficial container)" \
       org.opencontainers.image.description="Orchestrates the official iVentoy PXE server without privileged mode; downloads and verifies the latest official release at start. Not affiliated with iVentoy." \

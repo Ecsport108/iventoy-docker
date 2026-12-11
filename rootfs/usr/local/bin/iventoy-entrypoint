@@ -61,13 +61,18 @@
 #                                      if the generator's output differs). false: generate
 #                                      once, and again only when the link changes
 #
-#   WINDOWS_UPDATE_DRIVERS true     -> first logon of each build installs every driver
-#                                      Windows Update offers, before enrollment (needs the
-#                                      web UI password and an answer file with FirstLogon
-#                                      commands; uses the OSD module, downloaded on the device)
-#   OEM_DRIVERS           false     -> true: also run the OEM's update utility (Dell Command
-#                                      Update, HP Image Assistant, Lenovo System Update) where
-#                                      the model supports it, else the OEM driver pack
+#   Driver stage (first logon of each build, before enrollment; needs the web UI password
+#   and an answer file with FirstLogon commands; see README "Drivers at first logon"):
+#   WINDOWS_UPDATE_DRIVERS false    -> true: install every driver Windows Update offers
+#   OEM_DRIVERS           false     -> business: the OEM's business update tool where the model
+#                                      supports it (Dell Command Update, HP Image Assistant,
+#                                      Lenovo updates via LSUClient), else the OEM driver pack.
+#                                      all: also the consumer tool where no business tool applies
+#                                      (true = business)
+#   CHIP_DRIVERS          false     -> true: Intel / NVIDIA / AMD driver tools for the chips found
+#   BLOCK_FIRMWARE_INSTALLERS false -> true: stop firmware (WPBT) from installing vendor
+#                                      software on first boot (Armoury Crate etc.; also blocks
+#                                      Absolute persistence)
 
 CONFIG=/config
 ISO_DIR=/iso
@@ -82,6 +87,7 @@ PROV_OUT="$PROV_DIR/inject"              # generated injection content ($OEM$\..
 AUTOINSTALL_DIR="$CONFIG/autoinstall"   # auto-install scripts to bind (autounattend.xml)
 DRIVERS_SRC="$CONFIG/drivers-inject"    # generated injection content (driver stage script)
 DRIVERS_SCRIPT=/usr/local/share/iventoy-docker/iventoy-drivers.ps1
+DRIVERS_TOOLS=/usr/local/share/iventoy-docker/iventoy-drivers.json   # vendor tool list
 
 # Logs go to stderr so they never pollute a value captured with $(...).
 # Docker captures stdout and stderr alike, so the container log is unaffected.
@@ -267,22 +273,24 @@ build_ppkg_once() {
   esac
 }
 
-# Driver stage (WINDOWS_UPDATE_DRIVERS / OEM_DRIVERS): iventoy-drivers.ps1 rides in the
+# Driver stage (WINDOWS_UPDATE_DRIVERS / OEM_DRIVERS / CHIP_DRIVERS): iventoy-drivers.ps1 rides in the
 # injection archive ($OEM$ -> C:\Windows\Setup\Scripts) and iventoy-config adds its call to
 # the served answer file's FirstLogon commands. Only when the container binds the answer
 # files (web UI password set) and one of them has FirstLogon commands to extend.
 drivers_on() {
-  local wu="${WINDOWS_UPDATE_DRIVERS:-true}" oem="${OEM_DRIVERS:-false}"
-  [ "${wu,,}" = "true" ] || [ "${oem,,}" = "true" ] || return 1
+  [ -n "$(iventoy-drivers-args)" ] || return 1
   [ -n "${IVENTOY_WEBUI_PASSWORD:-}" ] || return 1
   grep -lsq '<FirstLogonCommands>' "$AUTOINSTALL_DIR"/* 2>/dev/null
 }
 stage_driver_script() {
-  local dst="$DRIVERS_SRC/\$OEM\$/\$\$/Setup/Scripts/iventoy-drivers.ps1"
+  local dir="$DRIVERS_SRC/\$OEM\$/\$\$/Setup/Scripts" f
   if drivers_on; then
-    mkdir -p "$(dirname "$dst")"
-    # Copy only on a real change, so the archive fingerprint (size + mtime) stays put.
-    cmp -s "$DRIVERS_SCRIPT" "$dst" || cp -f "$DRIVERS_SCRIPT" "$dst"
+    mkdir -p "$dir"
+    # The script and its tool list. Copy only on a real change, so the archive
+    # fingerprint (size + mtime) stays put.
+    for f in "$DRIVERS_SCRIPT" "$DRIVERS_TOOLS"; do
+      cmp -s "$f" "$dir/$(basename "$f")" || cp -f "$f" "$dir/"
+    done
   else
     rm -rf "$DRIVERS_SRC"
   fi

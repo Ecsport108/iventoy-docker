@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# iventoy-drivers-args -- print the switches for iventoy-drivers.ps1 from the container's
+# driver settings (empty: the driver stage is off). Shared by the entrypoint and
+# iventoy-config so both read the settings the same way.
+#
+#   WINDOWS_UPDATE_DRIVERS  true          -> -WindowsUpdate
+#   OEM_DRIVERS             business|true -> -Oem business     all -> -Oem all
+#   CHIP_DRIVERS            true          -> -Chip
+set -u
+lc(){ local v="${1:-}"; v="${v,,}"; printf '%s' "${v//[[:space:]]/}"; }
+a=""
+[ "$(lc "${WINDOWS_UPDATE_DRIVERS:-false}")" = true ] && a+=" -WindowsUpdate"
+case "$(lc "${OEM_DRIVERS:-false}")" in
+  business|true) a+=" -Oem business" ;;
+  all)           a+=" -Oem all" ;;
+  false|"")      ;;
+  *)             echo "[iventoy-drivers-args] OEM_DRIVERS='${OEM_DRIVERS}' is not false, business or all; ignoring it" >&2 ;;
+esac
+[ "$(lc "${CHIP_DRIVERS:-false}")" = true ] && a+=" -Chip"
+# Testing: install these iventoy-drivers.json entries (comma-separated names) whatever the
+# hardware. Only with the driver stage otherwise on.
+if [ -n "$a" ] && [ -n "${DRIVERS_INCLUDE:-}" ]; then
+  inc="${DRIVERS_INCLUDE//\"/}"
+  a+=" -Include \"$inc\""
+fi
+printf '%s' "$a"

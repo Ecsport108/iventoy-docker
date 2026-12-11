@@ -224,27 +224,68 @@ At each check the container downloads the generator's output for your link (one 
 
 ### Drivers at first logon
 
-A freshly installed Windows reaches the sign-in screen with only its inbox drivers. Audio, cameras (and so Windows Hello), graphics, and sometimes touchpad or newer Wi-Fi arrive later, once Windows Update or your management tools catch up. The driver stage closes that gap during the build:
+A freshly installed Windows reaches the sign-in screen with only its inbox drivers. Audio, cameras (and so Windows Hello), graphics, and sometimes touchpad or newer Wi-Fi arrive later, once Windows Update or your management tools catch up. The driver stage closes that gap during the build. All settings are off by default, so a stock container changes nothing:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `WINDOWS_UPDATE_DRIVERS` | `true` | Install every driver Windows Update offers for the device (any brand) |
-| `OEM_DRIVERS` | `false` | Also run the manufacturer's update utility where the model supports one: **Dell Command Update**, **HP Image Assistant**, **Lenovo System Update** (drivers plus BIOS/firmware). Where none applies, install the model's **OEM driver pack** if one exists (Dell, HP, Lenovo, Microsoft Surface). These cover business product lines. Consumer models (Yoga, IdeaPad, Inspiron, Pavilion…) get the Windows Update drivers only. |
+| `WINDOWS_UPDATE_DRIVERS` | `false` | `true`: install every driver Windows Update offers for the device (any brand). This is the baseline the tools below build on |
+| `OEM_DRIVERS` | `false` | `business` (or `true`): the manufacturer's **business update tool** where the model supports it, run unattended for drivers, BIOS and firmware. Where none applies, the model's **OEM driver pack** if one exists. `all`: as `business`, plus the manufacturer's **consumer tool** on models no business tool supports |
+| `CHIP_DRIVERS` | `false` | `true`: install the chip makers' driver tools for the hardware found: **Intel Driver & Support Assistant**, **NVIDIA App**, **AMD Software** |
 
-How it works:
-- **Where it runs.** The container puts `iventoy-drivers.ps1` in the injection archive (it lands in `C:\Windows\Setup\Scripts`). It also inserts a call to it as the **first** of the served answer file's FirstLogon commands, so it finishes before your own first-logon steps such as enrollment and the final restart. This happens in the same served copy as the `pe.cmd` guard above; your file is never changed.
-- **Requirements.** Both settings need the web UI password and an answer file with FirstLogon commands. Schneegans files have them, and with auto-logon they run unattended.
-- **What does the work.** The [OSD PowerShell module](https://github.com/OSDeploy/OSD) (the engine behind OSDCloud), by David Segura / Recast Software and contributors, GPL-3.0. The script installs its **latest** release from the PowerShell Gallery on the device and calls its functions:
-  - `Start-WindowsUpdateDriver`
-  - its Dell Command Update, HP Image Assistant and Lenovo System Update helpers
-  - `Save-MyDriverPack`
+**Order on each device:**
+1. **Windows Update** drivers.
+2. **Business tool**, decided by each vendor's own support check:
 
-  None of OSD's code is part of this image; credit for the driver work goes to that project. Since it always pulls the latest OSD, an OSD change reaches your builds untested, as with the other auto-updates.
-- **Order.** OEM tooling runs first (the OEM-validated set plus firmware). Windows Update then fills whatever is still missing. Last, the log lists any device still without a working driver.
-- **It never fails a build.** Every step logs and moves on: no internet, an unsupported model, or an OEM tool error just leaves drivers to Windows Update after sign-in.
-- **Time.** Installing the OSD module takes about 3 minutes, and the Windows Update sweep about 5–20 (12 minutes for the whole stage in a test VM). OEM tooling adds roughly 10–30 more, including BIOS. Looking up an OEM driver pack indexes OSD's catalogs, which takes a few minutes, so it runs only for makes those catalogs cover (Dell, HP, Lenovo, Microsoft, Panasonic).
+   | Make | Support check | Tool (run unattended, no restart) |
+   |---|---|---|
+   | Dell, Alienware | system SKU in Dell's update catalog | Dell Command Update (winget); usage data off |
+   | HP | HP Image Assistant reference file for the board | HP Image Assistant |
+   | Lenovo | per-model update catalog (consumer models have one too) | [LSUClient](https://github.com/jantari/LSUClient) installs Lenovo's updates, BIOS included. Think models also get Lenovo System Update (winget) for later updates |
 
-Log: `C:\ProgramData\Build\Drivers.log` on the built device. Progress also shows in the console window during the auto-logon.
+   No tool updated the device? Then the model's OEM driver pack (Dell, HP, Lenovo, Microsoft Surface, Panasonic).
+3. **Consumer tool** (`OEM_DRIVERS=all`), only if no business tool supports the model: Dell SupportAssist, HP Support Assistant, Lenovo Vantage, MyASUS (laptops), ASUS Armoury Crate (ASUS boards), MSI Center, GIGABYTE @BIOS, Razer Synapse 4, Acer Care Center, Samsung Update, dynabook Support Utility, Fujitsu DeskUpdate. Most of these can't run updates unattended, so they're installed for the user (or you) to run.
+4. **Chip vendor tools** (`CHIP_DRIVERS=true`) for the Intel, NVIDIA or AMD hardware present. They may replace an OEM driver with the chip maker's newer one.
+5. The log lists any device still without a working driver.
+
+**Where tools come from**, tried in this order for each tool:
+1. **winget** (community repository; installed for all users).
+2. **Microsoft Store**:
+   - Installer-based Store apps run their current installer from the Store's own manifest.
+   - MSIX apps are downloaded straight from Microsoft's Store delivery service and **provisioned for all users**.
+   - rg-adguard is the fallback for the download links.
+3. A **vendor page** read at build time for the current download link (AMD).
+4. A **fixed vendor link**, only as a last resort.
+
+Downloads outside winget and the Store are checked for a valid signature from the expected publisher before they run. The full list, with every package ID and match rule, is [`iventoy-drivers.json`](rootfs/usr/local/share/iventoy-docker/iventoy-drivers.json); pull requests for more vendors are welcome.
+
+**How it works:**
+- **Where it runs.** The container puts `iventoy-drivers.ps1` and the tool list in the injection archive (they land in `C:\Windows\Setup\Scripts`). It also inserts a call to the script as the **first** of the served answer file's FirstLogon commands. So it finishes before your own first-logon steps, such as enrollment and the final restart. This happens in the same served copy as the `pe.cmd` guard above; your file is never changed.
+- **Requirements.** The web UI password, and an answer file with FirstLogon commands. Schneegans files have them, and with auto-logon they run unattended.
+- **Never fails a build, never restarts mid-way.** Every step logs and moves on. Updates that need a restart (BIOS, firmware) finish at the build's own final restart.
+- **Time.** Installing the OSD module takes about 3 minutes, and the Windows Update sweep about 5–20 (12 minutes for the whole stage in a test VM). Vendor tools add roughly 10–30 more, including BIOS.
+- **Always the latest.** Everything below is downloaded on the device at build time, so a change in any of them reaches your builds untested, as with the other auto-updates.
+
+**Built on other projects** (none of their code is in this image; credit for the work goes to them):
+- [OSD PowerShell module](https://github.com/OSDeploy/OSD) (the engine behind OSDCloud), David Segura / Recast Software and contributors, GPL-3.0: Windows Update drivers, Dell and HP support checks, HP Image Assistant, OEM driver packs.
+- [LSUClient](https://github.com/jantari/LSUClient), jantari, MIT: Lenovo updates.
+- [Get-MSStoreInstaller](https://www.powershellgallery.com/packages/Get-MSStoreInstaller), MIT: Microsoft Store download links.
+- [OEMScout](https://github.com/consigcody94/OEMScout), consigcody94, MIT: the approach for the vendor support checks. A young project worth watching for deeper integration later.
+
+**Tested so far** (in a VM, every setting on): the firmware install block, Windows Update, the unknown-make path, a winget install for all users (Intel Driver & Support Assistant) and a Store app provisioned for all users (Samsung Update). The Dell, HP and Lenovo paths, the other consumer and chip tools, and the vendor-page download (AMD) still need real hardware; this section will say so as each one is confirmed.
+
+Log: `C:\ProgramData\Build\Drivers.log` on the built device (Dell Command Update also writes `DellCommandUpdate.log` there). Progress also shows in the console window during the auto-logon.
+
+### Block software installs from firmware
+
+Many motherboards and some laptops carry a program in their firmware that Windows runs at every boot: the *Windows Platform Binary Table* (WPBT). Vendors use it to install their utilities on a clean install, for example ASUS Armoury Crate, plus MSI and Gigabyte tools.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BLOCK_FIRMWARE_INSTALLERS` | `false` | `true`: Windows ignores the firmware's program, so only what you (or the driver stage) install arrives |
+
+- **How.** The served answer file's `pe.cmd` gets two more lines before its final reboot. They set Windows' own switch for this, `DisableWpbtExecution`, in the new installation's registry. It's written offline, so it's in place before Windows first boots.
+- **Requirements.** The web UI password, and an answer file that installs through `pe.cmd` (Schneegans generator).
+- **Side effect.** The same mechanism carries the persistence agent of anti-theft products such as **Absolute (Computrace)**. With this on, Windows won't run it, so leave it off on fleets that rely on Absolute.
 
 ## Volumes
 

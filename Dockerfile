@@ -36,7 +36,7 @@ COPY iso-builder/ppkg-build /usr/local/bin/ppkg-build
 COPY iso-builder/ppkg-template/ /usr/local/share/ppkg-template/
 # Applies the container-managed iVentoy settings (bindings, menu/auto) via its web API.
 COPY iso-builder/iventoy-config /usr/local/bin/iventoy-config
-RUN chmod 0755 /usr/local/bin/iventoy-entrypoint /usr/local/bin/winiso-build /usr/local/bin/winject-build /usr/local/bin/ppkg-build /usr/local/bin/iventoy-config
+RUN chmod 0755 /usr/local/bin/iventoy-entrypoint /usr/local/bin/iventoy-drivers-args /usr/local/bin/winiso-build /usr/local/bin/winject-build /usr/local/bin/ppkg-build /usr/local/bin/iventoy-config
 
 ENV IVENTOY_VERSION="" \
     AUTO_START_PXE=true \
@@ -52,8 +52,10 @@ ENV IVENTOY_VERSION="" \
     RST_DRIVERS=false \
     RST_DRIVERS_AUTO_UPDATE=true \
     PROVISIONING_PACKAGE=false \
-    WINDOWS_UPDATE_DRIVERS=true \
-    OEM_DRIVERS=false
+    WINDOWS_UPDATE_DRIVERS=false \
+    OEM_DRIVERS=false \
+    CHIP_DRIVERS=false \
+    BLOCK_FIRMWARE_INSTALLERS=false
 
 LABEL org.opencontainers.image.title="iVentoy (unofficial container)" \
       org.opencontainers.image.description="Orchestrates the official iVentoy PXE server without privileged mode; downloads and verifies the latest official release at start. Not affiliated with iVentoy." \

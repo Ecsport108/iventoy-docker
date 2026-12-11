@@ -87,35 +87,69 @@ fi
 # image is visible on a drive (or on any later pass), and skip just the first, too-early
 # pass. Your file is never changed; the copy follows it.
 #
-# The same copy carries the driver stage (WINDOWS_UPDATE_DRIVERS / OEM_DRIVERS): when the
-# entrypoint has put iventoy-drivers.ps1 in the injection archive, a FirstLogon command
-# running it is inserted first (Order 1; the file's own commands move down by one), so
-# drivers are in before the answer file's own first-logon steps (enrollment, restart).
+# The same copy carries two optional additions:
+#   * the driver stage (WINDOWS_UPDATE_DRIVERS / OEM_DRIVERS / CHIP_DRIVERS): when the
+#     entrypoint has put iventoy-drivers.ps1 in the injection archive, a FirstLogon command
+#     running it is inserted first (Order 1; the file's own commands move down by one), so
+#     drivers are in before the answer file's own first-logon steps (enrollment, restart).
+#   * BLOCK_FIRMWARE_INSTALLERS: pe.cmd gets two more lines just before its final reboot,
+#     setting DisableWpbtExecution in the new installation's registry (offline, so it is in
+#     place before Windows first boots and the firmware's WPBT program would run). Inserted
+#     as their own commands (a command line is limited to 259 characters); the commands
+#     after them move down by two.
 SERVED_DIR="/config/autoinstall-served"
 PE_CALL='<Path>cmd.exe /c "X:\pe.cmd"</Path>'
 PE_GUARD='<Path>cmd.exe /c "(for %d in (C D E F G H I J K L M N O P Q T U V X Y Z) do @if exist %d:\sources\install.* echo.&gt;X:\vtoy-img) &amp; if exist X:\vtoy-img (X:\pe.cmd) else if exist X:\vtoy-skip (X:\pe.cmd) else (echo.&gt;X:\vtoy-skip)"</Path>'
+PE_REBOOT='echo:wpeutil.exe reboot'        # the pe.cmd line the WPBT lines go before
+WPBT_PRINT='cmd.exe /c &gt;&gt;X:\pe.cmd (echo:call :print ^"Blocking software installs pushed by the firmware^")'
+WPBT_REG='cmd.exe /c &gt;&gt;X:\pe.cmd (echo:reg.exe LOAD HKLM\mount W:\Windows\System32\config\SYSTEM&amp;echo:reg.exe ADD ^"HKLM\mount\ControlSet001\Control\Session Manager^" /v DisableWpbtExecution /t REG_DWORD /d 1 /f&amp;echo:reg.exe UNLOAD HKLM\mount)'
 DRIVERS_STAGED="/config/drivers-inject/\$OEM\$/\$\$/Setup/Scripts/iventoy-drivers.ps1"
-drivers_args(){  # the script's switches, from the container settings
-  local a="" wu="${WINDOWS_UPDATE_DRIVERS:-true}" oem="${OEM_DRIVERS:-false}"
-  [ "${wu,,}" = true ] && a+=" -WindowsUpdate"
-  [ "${oem,,}" = true ] && a+=" -Oem"
-  echo "$a"
-}
+drivers_args(){ iventoy-drivers-args 2>/dev/null; }   # the script's switches, from the settings
+wpbt_on(){ local v="${BLOCK_FIRMWARE_INSTALLERS:-false}"; [ "${v,,}" = true ]; }
 served_path(){  # served_path FILE -> echoes the path to bind (a served copy, or FILE itself)
-  local f="$1" out tmp stats pe=0 flc=0 drv="" what=()
+  local f="$1" out tmp stats pe=0 flc=0 wp=0 drv="" what=()
   grep -qF "$PE_CALL" "$f" 2>/dev/null && pe=1
   if [ -f "$DRIVERS_STAGED" ] && [ -n "$(drivers_args)" ] && grep -qF '<FirstLogonCommands>' "$f" 2>/dev/null; then
     flc=1
-    drv="<CommandLine>powershell.exe -WindowStyle \"Normal\" -ExecutionPolicy \"Bypass\" -NoProfile -File \"C:\\Windows\\Setup\\Scripts\\iventoy-drivers.ps1\"$(drivers_args)</CommandLine>"
+    local da; da=$(drivers_args | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')   # XML text
+    drv="<CommandLine>powershell.exe -WindowStyle \"Normal\" -ExecutionPolicy \"Bypass\" -NoProfile -File \"C:\\Windows\\Setup\\Scripts\\iventoy-drivers.ps1\"$da</CommandLine>"
   fi
-  [ "$pe" = 1 ] || [ "$flc" = 1 ] || { echo "$f"; return; }
+  if wpbt_on; then
+    if grep -qF "$PE_REBOOT" "$f" 2>/dev/null; then wp=1
+    else log "WARNING: BLOCK_FIRMWARE_INSTALLERS needs an answer file that installs through pe.cmd (Schneegans generator); $(basename "$f") does not, so firmware installers are not blocked"; fi
+  fi
+  [ "$pe" = 1 ] || [ "$flc" = 1 ] || [ "$wp" = 1 ] || { echo "$f"; return; }
   out="$SERVED_DIR/$(basename "$f")"; tmp="$out.tmp"; stats="$out.stats"
   mkdir -p "$SERVED_DIR"
-  # One pass: guard the pe.cmd call (exactly one expected); inside <FirstLogonCommands>,
-  # shift every <Order> down by one and insert the driver command as Order 1.
-  OLD="$PE_CALL" NEW="$PE_GUARD" PE="$pe" FLC="$flc" DRV="$drv" awk '
-    BEGIN { o = ENVIRON["OLD"]; n = ENVIRON["NEW"]; pe = ENVIRON["PE"] + 0; flc = ENVIRON["FLC"] + 0; drv = ENVIRON["DRV"] }
+  # One pass: guard the pe.cmd call (exactly one expected); in the windowsPE pass, insert
+  # the WPBT commands before the one that writes pe.cmd's reboot line and renumber the
+  # commands after them; inside <FirstLogonCommands>, shift every <Order> down by one and
+  # insert the driver command as Order 1.
+  OLD="$PE_CALL" NEW="$PE_GUARD" PE="$pe" FLC="$flc" DRV="$drv" \
+  WP="$wp" MARK="$PE_REBOOT" WP1="$WPBT_PRINT" WP2="$WPBT_REG" awk '
+    BEGIN { o = ENVIRON["OLD"]; n = ENVIRON["NEW"]; pe = ENVIRON["PE"] + 0; flc = ENVIRON["FLC"] + 0; drv = ENVIRON["DRV"]
+            wp = ENVIRON["WP"] + 0; mark = ENVIRON["MARK"]; wp1 = ENVIRON["WP1"]; wp2 = ENVIRON["WP2"] }
+    function order_of(s) { return match(s, /<Order>[0-9]+<\/Order>/) ? substr(s, RSTART + 7, RLENGTH - 15) + 0 : 0 }
+    function set_order(s, k) { if (match(s, /<Order>[0-9]+<\/Order>/)) s = substr(s, 1, RSTART - 1) "<Order>" k "</Order>" substr(s, RSTART + RLENGTH); return s }
+    function wp_block(ind, k, path) {
+      print ind "<RunSynchronousCommand wcm:action=\"add\">"
+      print ind "\t<Order>" k "</Order>"
+      print ind "\t<Path>" path "</Path>"
+      print ind "</RunSynchronousCommand>"
+    }
     pe { i = index($0, o); if (i) { pc++; $0 = substr($0, 1, i - 1) n substr($0, i + length(o)) } }
+    wp && /<settings pass="windowsPE">/ { inpe = 1 }
+    wp && inpe && /<\/settings>/ { inpe = 0 }
+    # windowsPE commands are buffered whole, so the inserted pair can go before one.
+    wp && inpe && /<RunSynchronousCommand[ >]/ { buf = 1; nb = 0; match($0, /^[ \t]*/); bind = substr($0, 1, RLENGTH) }
+    buf { b[++nb] = $0
+          if ($0 ~ /<\/RunSynchronousCommand>/) {
+            buf = 0; txt = ""; for (j = 1; j <= nb; j++) txt = txt b[j] "\n"
+            k = order_of(txt)
+            if (!wdone && index(txt, mark)) { wp_block(bind, k, wp1); wp_block(bind, k + 1, wp2); wc++; wdone = 1; shift = 2 }
+            for (j = 1; j <= nb; j++) print (shift ? set_order(b[j], order_of(b[j]) ? order_of(b[j]) + shift : 0) : b[j])
+          }
+          next }
     flc && /<\/FirstLogonCommands>/ { inblk = 0 }
     flc && inblk && match($0, /<Order>[0-9]+<\/Order>/) {
       num = substr($0, RSTART + 7, RLENGTH - 15) + 1
@@ -130,18 +164,26 @@ served_path(){  # served_path FILE -> echoes the path to bind (a served copy, or
       print ind "\t\t" drv
       print ind "\t</SynchronousCommand>"
     }
-    END { printf "%d %d\n", pc, fc > "/dev/stderr" }' "$f" > "$tmp" 2> "$stats"
-  read -r pc fc < "$stats" 2>/dev/null; rm -f "$stats"
-  if { [ "$pe" = 1 ] && [ "${pc:-0}" != 1 ]; } || { [ "$flc" = 1 ] && [ "${fc:-0}" != 1 ]; }; then
+    END { printf "%d %d %d\n", pc, fc, wc > "/dev/stderr" }' "$f" > "$tmp" 2> "$stats"
+  read -r pc fc wc < "$stats" 2>/dev/null; rm -f "$stats"
+  if { [ "$pe" = 1 ] && [ "${pc:-0}" != 1 ]; } || { [ "$flc" = 1 ] && [ "${fc:-0}" != 1 ]; } || { [ "$wp" = 1 ] && [ "${wc:-0}" != 1 ]; }; then
     rm -f "$tmp"
-    log "WARNING: $(basename "$f") has an unexpected layout (pe.cmd calls: ${pc:-?}, FirstLogonCommands blocks: ${fc:-?}); serving it unchanged"
+    log "WARNING: $(basename "$f") has an unexpected layout (pe.cmd calls: ${pc:-?}, FirstLogonCommands blocks: ${fc:-?}, pe.cmd reboot commands: ${wc:-?}); serving it unchanged"
     echo "$f"; return
   fi
   [ "$pe" = 1 ] && what+=("its pe.cmd call guarded against iVentoy's early wpeinit pass")
+  [ "$wp" = 1 ] && what+=("firmware (WPBT) installers blocked")
   [ "$flc" = 1 ] && what+=("the driver stage ($(drivers_args | sed 's/^ //')) added to its first logon")
   # Rewrite only on a real change, so an unchanged copy keeps its timestamp (no PXE restart).
   if cmp -s "$tmp" "$out"; then rm -f "$tmp"
-  else mv -f "$tmp" "$out"; log "serving $(basename "$f") with $(IFS=';'; echo "${what[*]}" | sed 's/;/ and /')"; fi
+  else
+    mv -f "$tmp" "$out"
+    local list="${what[0]}" i
+    for ((i = 1; i < ${#what[@]}; i++)); do
+      if ((i == ${#what[@]} - 1)); then list+=" and ${what[i]}"; else list+=", ${what[i]}"; fi
+    done
+    log "serving $(basename "$f") with $list"
+  fi
   echo "$out"
 }
 

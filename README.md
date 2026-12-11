@@ -148,9 +148,11 @@ To fix it, add that adapter's driver as custom content:
 
 These drivers are site-specific, so the image never ships any: add only the ones your docks need.
 
-How it works: just before it waits for a network adapter, iVentoy's helper runs `X:\Windows\System32\ventoy\pnp_drv_load.bat` if it exists. iVentoy normally writes that file itself, for NICs whose driver is in WinPE but isn't loaded. The archive pre-places one that runs `drvload` on every network-class `.inf` under `X:\$WinPEDriver$`. Caveats (seen in iVentoy 1.0.52):
-- **The hook is undocumented**, so a future iVentoy release could drop it.
-- **iVentoy's own file replaces ours** when it finds an inbox-driver NIC to load (for example, a machine with built-in Ethernet as well as the dock). The built-in NIC then works, but the dock's may not.
+**Which driver is used:**
+- **Adapter supported natively by WinPE:** WinPE's own driver is used, and nothing needs staging.
+- **Adapter not supported:** your staged driver is loaded, provided it's under `$WinPEDriver$` as above *and* no other network adapter in the machine is natively supported.
+
+That second condition comes from how the hook works. Just before it waits for a network adapter, iVentoy's helper runs `X:\Windows\System32\ventoy\pnp_drv_load.bat`. iVentoy writes that file itself, to load WinPE's built-in drivers, whenever *any* adapter in the machine has one, even an adapter that isn't the one you're booting from. Its file then replaces the one this image pre-places, which loads the network-class `.inf` files from `X:\$WinPEDriver$`. Our loader therefore runs only when iVentoy has nothing of its own to load. Example: a laptop whose built-in Ethernet WinPE supports, booted through a USB dock with an unsupported chip, won't bring up the dock; plug the cable into the built-in port instead. (Seen in iVentoy 1.0.52. The hook is undocumented, so a future iVentoy release could change or drop it.)
 
 If a dock NIC doesn't come up, read `vtoype.log` (in WinPE, or in the appdata `log/client/<client-ip>.zip` that iVentoy uploads after each boot).
 

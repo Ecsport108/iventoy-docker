@@ -78,9 +78,45 @@ if [ "$REFRESH" = 1 ]; then
   fi
 fi
 
+# ---------------------------------------------------------------- served answer files
+# iVentoy's WinPE runs wpeinit before it attaches the ISO, and wpeinit already runs the
+# answer file's windowsPE commands. An answer file that builds and runs X:\pe.cmd
+# (Schneegans generator) then halts at "Could not locate install.wim ... Press any key"
+# until someone presses a key; Windows Setup only runs pe.cmd properly afterwards. So such
+# a file is served as a copy whose one pe.cmd call is guarded: run pe.cmd once the Windows
+# image is visible on a drive (or on any later pass), and skip just the first, too-early
+# pass. Your file is never changed; the copy follows it.
+SERVED_DIR="/config/autoinstall-served"
+PE_CALL='<Path>cmd.exe /c "X:\pe.cmd"</Path>'
+PE_GUARD='<Path>cmd.exe /c "(for %d in (C D E F G H I J K L M N O P Q T U V X Y Z) do @if exist %d:\sources\install.* echo.&gt;X:\vtoy-img) &amp; if exist X:\vtoy-img (X:\pe.cmd) else if exist X:\vtoy-skip (X:\pe.cmd) else (echo.&gt;X:\vtoy-skip)"</Path>'
+served_path(){  # served_path FILE -> echoes the path to bind (a guarded copy, or FILE itself)
+  local f="$1" out tmp
+  grep -qF "$PE_CALL" "$f" 2>/dev/null || { echo "$f"; return; }
+  out="$SERVED_DIR/$(basename "$f")"; tmp="$out.tmp"
+  mkdir -p "$SERVED_DIR"
+  if OLD="$PE_CALL" NEW="$PE_GUARD" awk 'BEGIN { o = ENVIRON["OLD"]; n = ENVIRON["NEW"] }
+       { i = index($0, o); if (i) { c++; $0 = substr($0, 1, i - 1) n substr($0, i + length(o)) } print }
+       END { exit (c == 1 ? 0 : 3) }' "$f" > "$tmp"; then
+    # Rewrite only on a real change, so an unchanged copy keeps its timestamp (no PXE restart).
+    if cmp -s "$tmp" "$out"; then rm -f "$tmp"; else mv -f "$tmp" "$out"; log "serving $(basename "$f") with its pe.cmd call guarded against iVentoy's early wpeinit pass"; fi
+    echo "$out"
+  else
+    rm -f "$tmp"
+    log "WARNING: $(basename "$f") calls X:\\pe.cmd more than once; serving it unchanged (an install may wait for a keypress)"
+    echo "$f"
+  fi
+}
+
 # ---------------------------------------------------------------- desired state
 inj=""; [ -f "$INJ" ] && inj="$INJ"
-mapfile -t scripts < <(find "$SCRIPTS_DIR" -maxdepth 1 -type f ! -name '.*' 2>/dev/null | sort)
+mapfile -t sources < <(find "$SCRIPTS_DIR" -maxdepth 1 -type f ! -name '.*' 2>/dev/null | sort)
+scripts=()
+for f in "${sources[@]}"; do scripts+=("$(served_path "$f")"); done
+# Guarded copies whose answer file is gone, or no longer needs one.
+for f in "$SERVED_DIR"/*; do
+  [ -f "$f" ] || continue
+  printf '%s\n' "${scripts[@]}" | grep -qxF "$f" || rm -f "$f"
+done
 prev_scripts=$(jq -c '.scripts // []' "$STATE" 2>/dev/null || echo '[]')
 prev_auto=$(jq -r '.auto // false' "$STATE" 2>/dev/null || echo false)
 
@@ -114,13 +150,14 @@ for id in "${win_ids[@]}"; do
   have=$(jq -c '[.auto_scripts[]? | (.path? // .script? // .) | tostring]' <<<"$info")
   for s in "${scripts[@]}"; do
     jq -e --arg s "$s" 'any(.[]; contains($s))' <<<"$have" >/dev/null \
-      || calls+=("$(jq -cn --argjson i "$id" --arg s "$s" '{method:"img_add_auto_script", id:$i, script:$s}')|$name: auto-install script $(basename "$s")")
+      || calls+=("$(jq -cn --argjson i "$id" --arg s "$s" '{method:"img_add_auto_script", id:$i, script:$s}')|$name: auto-install script $s")
   done
-  # Scripts this container added earlier whose file is gone: unbind them.
+  # Scripts this container added earlier that are no longer wanted (file gone, or now
+  # served as a guarded copy): unbind them.
   for s in $(jq -r '.[]' <<<"$prev_scripts"); do
-    [ -f "$s" ] && continue
+    printf '%s\n' "${scripts[@]}" | grep -qxF "$s" && continue
     jq -e --arg s "$s" 'any(.[]; contains($s))' <<<"$have" >/dev/null \
-      && calls+=("$(jq -cn --argjson i "$id" --arg s "$s" '{method:"img_del_auto_script", id:$i, script:$s}')|$name: remove script $(basename "$s")")
+      && calls+=("$(jq -cn --argjson i "$id" --arg s "$s" '{method:"img_del_auto_script", id:$i, script:$s}')|$name: unbind script $s")
   done
   nscripts=${#scripts[@]}
   if [ "$MODE" = auto ] && [ "$id" = "$def_id" ] && [ "$nscripts" -gt 0 ]; then

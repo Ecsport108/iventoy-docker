@@ -259,13 +259,14 @@ build_ppkg_once() {
 
 build_inject_once() {
   local drv="${RST_DRIVERS:-false}"; drv="${drv,,}"
-  local custom=no prov=no auto=no
+  local custom=no prov=no
   [ -d "$INJECT_SRC" ] && [ -n "$(ls -A "$INJECT_SRC" 2>/dev/null)" ] && custom=yes
   prov_on && [ -n "$(find "$PROV_OUT" -type f 2>/dev/null | head -n1)" ] && prov=yes
-  # The answer file also goes in at the archive root, as the fallback pe.cmd looks for.
-  [ -f "$AUTOINSTALL_DIR/autounattend.xml" ] && auto=yes
+  # No copy of the answer file goes in the archive: iVentoy itself places the bound script
+  # at X:\autounattend.xml, and a copy there could also make the boot menu's "without
+  # script" entry install (and wipe the disk) unattended.
   # Build the archive if drivers are wanted or there is content to include.
-  [ "$drv" = "true" ] || [ "$custom" = "yes" ] || [ "$prov" = "yes" ] || [ "$auto" = "yes" ] || return 0
+  [ "$drv" = "true" ] || [ "$custom" = "yes" ] || [ "$prov" = "yes" ] || return 0
   (
     flock -n 200 || { log "injection build already in progress; skipping this pass"; exit 0; }
     au="${RST_DRIVERS_AUTO_UPDATE:-true}"
@@ -275,7 +276,6 @@ build_inject_once() {
     fi
     args=( --out "$INJECT_OUT" --out-name injection --work "$CONFIG/winject-work" )
     [ "$drv" = "true" ] || args+=( --no-drivers )
-    [ "$auto" = "yes" ] && args+=( --src "$AUTOINSTALL_DIR" )
     [ "$custom" = "yes" ] && args+=( --src "$INJECT_SRC" )
     # Generated content last, so the managed enroll.ppkg wins over a hand-placed one.
     [ "$prov" = "yes" ] && args+=( --src "$PROV_OUT" )

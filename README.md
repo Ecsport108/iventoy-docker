@@ -110,9 +110,9 @@ For unattended Windows installs on modern Intel machines, WinPE often can't see 
 
 > **Beta, best-effort, no guarantees.** It relies on Intel's undocumented download-redirect behavior and the internal packing of `SetupRST.exe`; either can change at any Intel release. It stages *unmodified* Intel driver files.
 
-How it works: for each Intel generation it covers, it resolves that generation's *current* driver via Intel's `cdrdv2` content redirect, downloads `SetupRST.exe`, and extracts the `.inf/.sys/.cat` (via `7z`, twice — the driver is a zip embedded in the installer's PE). It stages those under `$WinPEDriver$\` (WinPE auto-loads anything there) and copies your custom content in at the archive root. The archive is replaced in place, so iVentoy needs no re-binding.
+How it works: for each Intel generation it covers, it resolves that generation's *current* driver via Intel's `cdrdv2` content redirect, downloads `SetupRST.exe`, and extracts the `.inf/.sys/.cat` (via `7z`, twice — the driver is a zip embedded in the installer's PE). It stages those under `$WinPEDriver$\` (Windows Setup loads anything there) and copies your custom content in at the archive root. The archive is replaced in place, so iVentoy needs no re-binding.
 
-**Custom content** goes in the appdata folder `injection/custom/` (i.e. `/config/injection/custom/` in the container). Anything there is merged into the archive — e.g. an `autounattend.xml` fallback, or your own `enroll.ppkg` under `$OEM$\$$\Setup\Scripts` (or let the [enrollment package option](#optional-entra-enrollment-package-beta) manage that one). **If that folder has files, the archive is built even when `RST_DRIVERS=false`** (a custom-only archive); with `RST_DRIVERS=true` the drivers are added too.
+**Custom content** goes in the appdata folder `injection/custom/` (i.e. `/config/injection/custom/` in the container). Anything there is merged into the archive — e.g. extra drivers (see [USB / dock network adapters](#usb--dock-network-adapters)), or your own `enroll.ppkg` under `$OEM$\$$\Setup\Scripts` (or let the [enrollment package option](#optional-entra-enrollment-package-beta) manage that one). **If that folder has files, the archive is built even when `RST_DRIVERS=false`** (a custom-only archive); with `RST_DRIVERS=true` the drivers are added too.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -134,6 +134,30 @@ Notes:
 - The archive layout produced is `$WinPEDriver$\rst-<id>\…` (drivers) plus everything from `injection/custom/`. That matches the WinPE/`$OEM$` conventions Windows Setup expects.
 - **You still bind the archive once** per Windows ISO in iVentoy's *Image Management* page. Because the filename is stable and replaced in place, iVentoy picks up new builds with no re-binding.
 - If Intel changes `SetupRST.exe`'s packing, the build fails safe — it logs and keeps the last-good archive.
+- Whenever the archive has a network driver under `$WinPEDriver$\`, the builder also adds `Windows\System32\ventoy\pnp_drv_load.bat`, which loads it early (see the next section). If you put your own file at that path in `injection/custom/`, yours is used instead.
+
+### USB / dock network adapters
+
+iVentoy's WinPE helper brings up the network and attaches the ISO **before** Windows Setup starts, using only WinPE's built-in drivers. Most onboard and common USB NICs work. Many USB-C docks and USB Ethernet adapters (e.g. ASIX AX88179, some Realtek variants) have no inbox driver, so the boot stalls: Setup can't find `install.wim`, and `X:\Windows\System32\ventoy\vtoype.log` shows `NIC NOT found`.
+
+To fix it, add that adapter's driver as custom content:
+
+1. On a Windows machine with the dock or adapter attached, find the chip: *Device Manager → the adapter → Properties → Details → Hardware Ids* (e.g. `USB\VID_0B95&PID_1790`), or run `Get-PnpDevice -Class Net | Format-List FriendlyName,HardwareID`.
+2. Get the vendor's **Windows 10/11 x64** driver (the `.inf`, `.sys` and `.cat` files, not a setup `.exe`; extract the installer with 7-Zip if that's all there is).
+3. Put the files in their own subfolder: `injection/custom/$WinPEDriver$/<name>/` (e.g. `$WinPEDriver$/ASIX-AX88179/`). The container rebuilds the archive, and the loader is added automatically.
+
+These drivers are site-specific, so the image never ships any: add only the ones your docks need.
+
+How it works: just before it waits for a network adapter, iVentoy's helper runs `X:\Windows\System32\ventoy\pnp_drv_load.bat` if it exists. iVentoy normally writes that file itself, for NICs whose driver is in WinPE but isn't loaded. The archive pre-places one that runs `drvload` on every network-class `.inf` under `X:\$WinPEDriver$`. Caveats (seen in iVentoy 1.0.52):
+- **The hook is undocumented**, so a future iVentoy release could drop it.
+- **iVentoy's own file replaces ours** when it finds an inbox-driver NIC to load (for example, a machine with built-in Ethernet as well as the dock). The built-in NIC then works, but the dock's may not.
+
+If a dock NIC doesn't come up, read `vtoype.log` (in WinPE, or in the appdata `log/client/<client-ip>.zip` that iVentoy uploads after each boot).
+
+Related firmware notes from real hardware:
+- **Secure Boot "Standard" mode** boots through a Microsoft-signed shim, which needs the firmware option *Allow Microsoft 3rd Party UEFI CA* (Lenovo and others ship with it off). Without it you get *"EFI PXE … boot failed"*. Secure Boot itself stays on.
+- **Not every dock can PXE boot.** Network boot from a USB NIC depends on the laptop firmware supporting that chip. If no PXE entry appears, try a different dock or adapter.
+- **Garbled or "stitched" screen in WinPE:** set iVentoy's boot resolution (*Configuration*) to a standard mode such as `1920x1080`. The screen can stay black while WinPE loads and then appear normally.
 
 ## Optional: Entra enrollment package (beta)
 
@@ -176,7 +200,7 @@ Give the container iVentoy's web UI password and it does the per-ISO clicking fo
 With the password set, at every start and update check the container:
 
 - **binds `injection.zip`** as the injection archive of every Windows ISO,
-- **binds every file in the appdata `autoinstall/` folder** (`/config/autoinstall/`, e.g. your `autounattend.xml`) as an auto-install script of every Windows ISO, and removes scripts it bound whose file is gone. An `autounattend.xml` there is also copied into the injection archive's root, as a fallback for answer-file scripts that look for it in `X:\`,
+- **binds every file in the appdata `autoinstall/` folder** (`/config/autoinstall/`, e.g. your `autounattend.xml`) as an auto-install script of every Windows ISO, and removes scripts it bound whose file is gone. (iVentoy itself places the bound file at `X:\autounattend.xml` in WinPE, so no copy goes in the injection archive). An answer file that builds and runs `X:\pe.cmd` (Schneegans-generator files do) is bound as a copy in `/config/autoinstall-served/` that differs in one line. iVentoy's WinPE runs `wpeinit` before it attaches the ISO, and `wpeinit` already runs the answer file's commands. Unguarded, that early `pe.cmd` stops at *"Could not locate install.wim … Press any key"* and the install waits for a keypress. In the copy, the `pe.cmd` call skips just that first pass and runs normally once the Windows image is attached. Your file is never changed; the copy follows it,
 - **applies `AUTO_INSTALL`**: in `auto` it sets the default boot entry, the default script and a 10-second countdown; switching back to `menu` undoes exactly those,
 - **restarts PXE when needed.** iVentoy accepts these changes only while PXE is stopped, and it loads the archive and scripts into memory when PXE starts, so a rebuilt archive (a new driver, a renewed enrollment package) or an edited script is only served after a restart. The container stops PXE for a few seconds, applies the changes, and starts it again with your saved network settings. When nothing changed it leaves PXE alone. It also starts PXE if iVentoy's own auto-start didn't (with `AUTO_START_PXE=true`).
 

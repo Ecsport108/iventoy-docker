@@ -2,7 +2,7 @@
 # winject-build -- assemble an iVentoy injection archive (.zip) for unattended Windows
 # installs: auto-pull the current Intel VMD/RST F6 storage driver straight from Intel's
 # download CDN, extract it entirely in userspace, and merge it with your own injection
-# content (enroll.ppkg, $OEM$, an autounattend.xml fallback) into one archive.
+# content (enroll.ppkg, $OEM$, extra drivers) into one archive.
 #
 # BETA / best-effort: it relies on Intel's undocumented download-redirect behaviour and
 # on the internal packing of SetupRST.exe. Either can change at any Intel release. It
@@ -12,15 +12,19 @@
 #
 # The injection archive extracts to X:\ in WinPE. Layout produced:
 #   $WinPEDriver$\rst-<id>\{iaStorVD.inf,.sys,.cat}   <- auto-pulled Intel VMD driver(s)
-#   <everything from --src, copied in at the archive root>   <- your $OEM$, autounattend, etc.
-# WinPE auto-loads any driver under X:\$WinPEDriver$, so no run-script is needed.
+#   <everything from --src, copied in at the archive root>   <- your $OEM$, extra drivers, etc.
+#   Windows\System32\ventoy\pnp_drv_load.bat   <- generated when $WinPEDriver$ holds a network
+#                                                driver: drvloads it before iVentoy brings up
+#                                                the network
+# Windows Setup also loads $WinPEDriver$ drivers itself, but only after iVentoy has needed
+# the network to attach the ISO -- hence the early loader for USB/dock NICs.
 #
 # Options:
 #   --out DIR         where the finished .zip is placed (atomic move). Required.
 #   --out-name NAME   output basename (no .zip); default "injection"
 #   --src DIR         injection content, copied into the archive root; repeatable, later
 #                     folders win on a name clash (optional but
-#                     usually required for a real build: enroll.ppkg, $OEM$, autounattend)
+#                     usually required for a real build: enroll.ppkg, $OEM$)
 #   --work DIR        scratch dir (default: <out>/.winject-work)
 #   --pages LIST      comma-separated Intel download page IDs to pull VMD/RST drivers from.
 #                     Each page auto-resolves to its CURRENT driver. Default covers every
@@ -103,6 +107,7 @@ plan_drivers(){
 # (Must not end the group on a false test: set -e + pipefail would fail the $(...).)
 fingerprint(){
   {
+    echo "layout 2"   # bump when the generated archive layout changes (2: pnp_drv_load.bat hook)
     [ "${#PLAN[@]}" -gt 0 ] && printf '%s\n' "${PLAN[@]}"
     for s in "${SRCS[@]}"; do
       [ -d "$s" ] || continue
@@ -176,6 +181,46 @@ for s in "${SRCS[@]}"; do
   cp -a "$s"/. "$STAGE"/ 2>/dev/null || die "failed to copy --src content from $s"
 done
 [ -n "$(ls -A "$STAGE" 2>/dev/null)" ] || die "nothing to archive (no drivers and no --src)"
+
+# Early driver load. iVentoy's WinPE helper brings up the network and attaches the ISO
+# (Y:) before Windows Setup runs, using only WinPE's inbox drivers, so a USB/dock NIC
+# with no inbox driver never comes up ("NIC NOT found" in vtoype.log). Just before it
+# waits for the NIC, the helper calls X:\Windows\System32\ventoy\pnp_drv_load.bat if it
+# exists (an undocumented hook, verified with iVentoy 1.0.52). When $WinPEDriver$ holds a
+# network driver (Net class GUID; .inf files may be UTF-16, hence the NUL strip), ship one
+# that drvloads those. A hook supplied through --src is kept as-is.
+HOOK="$STAGE/Windows/System32/ventoy/pnp_drv_load.bat"
+has_net_inf(){
+  local f
+  while IFS= read -r -d '' f; do
+    # Not grep -q: it exits early, tr gets SIGPIPE, and pipefail turns a match into failure.
+    tr -d '\000' < "$f" | grep -i '4d36e972-e325-11ce-bfc1-08002be10318' >/dev/null && return 0
+  done < <(find "$STAGE/\$WinPEDriver\$" -iname '*.inf' -print0 2>/dev/null)
+  return 1
+}
+if has_net_inf; then
+  if [ -e "$HOOK" ]; then
+    log "keeping the pnp_drv_load.bat supplied in --src"
+  else
+    mkdir -p "$(dirname "$HOOK")"
+    printf '%s\r\n' \
+      '@echo off' \
+      'rem iventoy-docker: iVentoy calls this just before it waits for the network adapter.' \
+      'rem Load the network drivers from the injection archive so NICs that WinPE has no' \
+      'rem inbox driver for (USB/dock Ethernet) come up in time. Windows Setup loads the' \
+      'rem rest of $WinPEDriver$ (storage) itself later. Net = ClassGUID 4d36e972-...;' \
+      'rem "type" also reads UTF-16 .inf files. (WinPE has find.exe but no findstr.exe.)' \
+      'if not exist "X:\$WinPEDriver$" goto :eof' \
+      'for /r "X:\$WinPEDriver$" %%i in (*.inf) do (' \
+      '  type "%%i" | find /i "4d36e972-e325-11ce-bfc1-08002be10318" >nul && (' \
+      '    echo drvload "%%i"' \
+      '    drvload "%%i"' \
+      '  )' \
+      ')' \
+      'exit /b 0' > "$HOOK"
+    log "added early driver loader (Windows\\System32\\ventoy\\pnp_drv_load.bat)"
+  fi
+fi
 
 TMP="$WORK/.${NAME}.building.zip"; rm -f "$TMP"
 log "packaging injection archive"

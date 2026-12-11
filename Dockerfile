@@ -51,7 +51,9 @@ ENV IVENTOY_VERSION="" \
     WINDOWS_ISO_EDITION=Pro \
     RST_DRIVERS=false \
     RST_DRIVERS_AUTO_UPDATE=true \
-    PROVISIONING_PACKAGE=false
+    PROVISIONING_PACKAGE=false \
+    WINDOWS_UPDATE_DRIVERS=true \
+    OEM_DRIVERS=false
 
 LABEL org.opencontainers.image.title="iVentoy (unofficial container)" \
       org.opencontainers.image.description="Orchestrates the official iVentoy PXE server without privileged mode; downloads and verifies the latest official release at start. Not affiliated with iVentoy." \

@@ -41,6 +41,7 @@ No other capability is needed: DHCP, proxy DHCP, TFTP, HTTP, NBD, iSCSI, SMB and
    - choose the **DHCP server mode** in Configuration. On a network that already has a DHCP server you can't change, use **ProxyNet**: iVentoy then only answers PXE clients and never hands out IP addresses.
    - start the PXE service once from the main page. With **Auto-start PXE** = true, it starts on its own after that.
 4. Recommended: turn on iVentoy's web UI login (1.0.51+), and leave the boot menu timeout at 0, so nothing installs unless someone picks it.
+5. Network-boot machines once, from the firmware's one-time boot menu (F12 or similar), and keep the disk first in the boot order. The install forces only its first restart to the disk; Windows Setup restarts again later, and a machine set to boot from the network first lands back at the iVentoy menu there.
 
 The first start needs internet access to download iVentoy (about 28 MB). After that the archive is cached in `appdata/iventoy/cache`.
 
@@ -220,6 +221,30 @@ If you build your `autounattend.xml` with Christoph Schneegans' [unattend genera
 | `AUTOUNATTEND_AUTO_UPDATE` | `true` | `true`: regenerate at each update check. `false`: generate once, and again only when the link changes. **Highly recommended with `WINDOWS_ISO_AUTO_UPDATE=true`**, since a new Windows build may need the generator's newest fixes |
 
 At each check the container downloads the generator's output for your link (one request, about 66 KB) and compares it with the current file. **It only replaces the file when the output actually differs**, so an unchanged result triggers no archive rebuild and no PXE restart. If the site can't be reached or returns something that isn't an answer file, the current file stays. The generator is actively maintained and tracks new Windows releases, so regenerating picks up its fixes. The flip side: its changes reach your builds untested, the same as with the other auto-updates.
+
+### Drivers at first logon
+
+A freshly installed Windows reaches the sign-in screen with only its inbox drivers. Audio, cameras (and so Windows Hello), graphics, and sometimes touchpad or newer Wi-Fi arrive later, once Windows Update or your management tools catch up. The driver stage closes that gap during the build:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `WINDOWS_UPDATE_DRIVERS` | `true` | Install every driver Windows Update offers for the device (any brand) |
+| `OEM_DRIVERS` | `false` | Also run the manufacturer's update utility where the model supports one: **Dell Command Update**, **HP Image Assistant**, **Lenovo System Update** (drivers plus BIOS/firmware). Where none applies, install the model's **OEM driver pack** if one exists (Dell, HP, Lenovo, Microsoft Surface). These cover business product lines. Consumer models (Yoga, IdeaPad, Inspiron, Pavilion…) get the Windows Update drivers only. |
+
+How it works:
+- **Where it runs.** The container puts `iventoy-drivers.ps1` in the injection archive (it lands in `C:\Windows\Setup\Scripts`). It also inserts a call to it as the **first** of the served answer file's FirstLogon commands, so it finishes before your own first-logon steps such as enrollment and the final restart. This happens in the same served copy as the `pe.cmd` guard above; your file is never changed.
+- **Requirements.** Both settings need the web UI password and an answer file with FirstLogon commands. Schneegans files have them, and with auto-logon they run unattended.
+- **What does the work.** The [OSD PowerShell module](https://github.com/OSDeploy/OSD) (the engine behind OSDCloud), by David Segura / Recast Software and contributors, GPL-3.0. The script installs its **latest** release from the PowerShell Gallery on the device and calls its functions:
+  - `Start-WindowsUpdateDriver`
+  - its Dell Command Update, HP Image Assistant and Lenovo System Update helpers
+  - `Save-MyDriverPack`
+
+  None of OSD's code is part of this image; credit for the driver work goes to that project. Since it always pulls the latest OSD, an OSD change reaches your builds untested, as with the other auto-updates.
+- **Order.** OEM tooling runs first (the OEM-validated set plus firmware). Windows Update then fills whatever is still missing. Last, the log lists any device still without a working driver.
+- **It never fails a build.** Every step logs and moves on: no internet, an unsupported model, or an OEM tool error just leaves drivers to Windows Update after sign-in.
+- **Time.** Installing the OSD module takes about 3 minutes, and the Windows Update sweep about 5–20 (12 minutes for the whole stage in a test VM). OEM tooling adds roughly 10–30 more, including BIOS. Looking up an OEM driver pack indexes OSD's catalogs, which takes a few minutes, so it runs only for makes those catalogs cover (Dell, HP, Lenovo, Microsoft, Panasonic).
+
+Log: `C:\ProgramData\Build\Drivers.log` on the built device. Progress also shows in the console window during the auto-logon.
 
 ## Volumes
 

@@ -60,6 +60,14 @@
 #   AUTOUNATTEND_AUTO_UPDATE true   -> true: regenerate at each update check (replaced only
 #                                      if the generator's output differs). false: generate
 #                                      once, and again only when the link changes
+#
+#   WINDOWS_UPDATE_DRIVERS true     -> first logon of each build installs every driver
+#                                      Windows Update offers, before enrollment (needs the
+#                                      web UI password and an answer file with FirstLogon
+#                                      commands; uses the OSD module, downloaded on the device)
+#   OEM_DRIVERS           false     -> true: also run the OEM's update utility (Dell Command
+#                                      Update, HP Image Assistant, Lenovo System Update) where
+#                                      the model supports it, else the OEM driver pack
 
 CONFIG=/config
 ISO_DIR=/iso
@@ -72,6 +80,8 @@ INJECT_SRC="$CONFIG/injection/custom"
 PROV_DIR="$CONFIG/provisioning"          # sign-in + package state (secrets, mode 700)
 PROV_OUT="$PROV_DIR/inject"              # generated injection content ($OEM$\...\enroll.ppkg)
 AUTOINSTALL_DIR="$CONFIG/autoinstall"   # auto-install scripts to bind (autounattend.xml)
+DRIVERS_SRC="$CONFIG/drivers-inject"    # generated injection content (driver stage script)
+DRIVERS_SCRIPT=/usr/local/share/iventoy-docker/iventoy-drivers.ps1
 
 # Logs go to stderr so they never pollute a value captured with $(...).
 # Docker captures stdout and stderr alike, so the container log is unaffected.
@@ -257,16 +267,38 @@ build_ppkg_once() {
   esac
 }
 
+# Driver stage (WINDOWS_UPDATE_DRIVERS / OEM_DRIVERS): iventoy-drivers.ps1 rides in the
+# injection archive ($OEM$ -> C:\Windows\Setup\Scripts) and iventoy-config adds its call to
+# the served answer file's FirstLogon commands. Only when the container binds the answer
+# files (web UI password set) and one of them has FirstLogon commands to extend.
+drivers_on() {
+  local wu="${WINDOWS_UPDATE_DRIVERS:-true}" oem="${OEM_DRIVERS:-false}"
+  [ "${wu,,}" = "true" ] || [ "${oem,,}" = "true" ] || return 1
+  [ -n "${IVENTOY_WEBUI_PASSWORD:-}" ] || return 1
+  grep -lsq '<FirstLogonCommands>' "$AUTOINSTALL_DIR"/* 2>/dev/null
+}
+stage_driver_script() {
+  local dst="$DRIVERS_SRC/\$OEM\$/\$\$/Setup/Scripts/iventoy-drivers.ps1"
+  if drivers_on; then
+    mkdir -p "$(dirname "$dst")"
+    # Copy only on a real change, so the archive fingerprint (size + mtime) stays put.
+    cmp -s "$DRIVERS_SCRIPT" "$dst" || cp -f "$DRIVERS_SCRIPT" "$dst"
+  else
+    rm -rf "$DRIVERS_SRC"
+  fi
+}
+
 build_inject_once() {
   local drv="${RST_DRIVERS:-false}"; drv="${drv,,}"
-  local custom=no prov=no
+  local custom=no prov=no drivers=no
   [ -d "$INJECT_SRC" ] && [ -n "$(ls -A "$INJECT_SRC" 2>/dev/null)" ] && custom=yes
   prov_on && [ -n "$(find "$PROV_OUT" -type f 2>/dev/null | head -n1)" ] && prov=yes
+  stage_driver_script; [ -d "$DRIVERS_SRC" ] && drivers=yes
   # No copy of the answer file goes in the archive: iVentoy itself places the bound script
   # at X:\autounattend.xml, and a copy there could also make the boot menu's "without
   # script" entry install (and wipe the disk) unattended.
   # Build the archive if drivers are wanted or there is content to include.
-  [ "$drv" = "true" ] || [ "$custom" = "yes" ] || [ "$prov" = "yes" ] || return 0
+  [ "$drv" = "true" ] || [ "$custom" = "yes" ] || [ "$prov" = "yes" ] || [ "$drivers" = "yes" ] || return 0
   (
     flock -n 200 || { log "injection build already in progress; skipping this pass"; exit 0; }
     au="${RST_DRIVERS_AUTO_UPDATE:-true}"
@@ -276,6 +308,7 @@ build_inject_once() {
     fi
     args=( --out "$INJECT_OUT" --out-name injection --work "$CONFIG/winject-work" )
     [ "$drv" = "true" ] || args+=( --no-drivers )
+    [ "$drivers" = "yes" ] && args+=( --src "$DRIVERS_SRC" )
     [ "$custom" = "yes" ] && args+=( --src "$INJECT_SRC" )
     # Generated content last, so the managed enroll.ppkg wins over a hand-placed one.
     [ "$prov" = "yes" ] && args+=( --src "$PROV_OUT" )

@@ -86,25 +86,63 @@ fi
 # a file is served as a copy whose one pe.cmd call is guarded: run pe.cmd once the Windows
 # image is visible on a drive (or on any later pass), and skip just the first, too-early
 # pass. Your file is never changed; the copy follows it.
+#
+# The same copy carries the driver stage (WINDOWS_UPDATE_DRIVERS / OEM_DRIVERS): when the
+# entrypoint has put iventoy-drivers.ps1 in the injection archive, a FirstLogon command
+# running it is inserted first (Order 1; the file's own commands move down by one), so
+# drivers are in before the answer file's own first-logon steps (enrollment, restart).
 SERVED_DIR="/config/autoinstall-served"
 PE_CALL='<Path>cmd.exe /c "X:\pe.cmd"</Path>'
 PE_GUARD='<Path>cmd.exe /c "(for %d in (C D E F G H I J K L M N O P Q T U V X Y Z) do @if exist %d:\sources\install.* echo.&gt;X:\vtoy-img) &amp; if exist X:\vtoy-img (X:\pe.cmd) else if exist X:\vtoy-skip (X:\pe.cmd) else (echo.&gt;X:\vtoy-skip)"</Path>'
-served_path(){  # served_path FILE -> echoes the path to bind (a guarded copy, or FILE itself)
-  local f="$1" out tmp
-  grep -qF "$PE_CALL" "$f" 2>/dev/null || { echo "$f"; return; }
-  out="$SERVED_DIR/$(basename "$f")"; tmp="$out.tmp"
-  mkdir -p "$SERVED_DIR"
-  if OLD="$PE_CALL" NEW="$PE_GUARD" awk 'BEGIN { o = ENVIRON["OLD"]; n = ENVIRON["NEW"] }
-       { i = index($0, o); if (i) { c++; $0 = substr($0, 1, i - 1) n substr($0, i + length(o)) } print }
-       END { exit (c == 1 ? 0 : 3) }' "$f" > "$tmp"; then
-    # Rewrite only on a real change, so an unchanged copy keeps its timestamp (no PXE restart).
-    if cmp -s "$tmp" "$out"; then rm -f "$tmp"; else mv -f "$tmp" "$out"; log "serving $(basename "$f") with its pe.cmd call guarded against iVentoy's early wpeinit pass"; fi
-    echo "$out"
-  else
-    rm -f "$tmp"
-    log "WARNING: $(basename "$f") calls X:\\pe.cmd more than once; serving it unchanged (an install may wait for a keypress)"
-    echo "$f"
+DRIVERS_STAGED="/config/drivers-inject/\$OEM\$/\$\$/Setup/Scripts/iventoy-drivers.ps1"
+drivers_args(){  # the script's switches, from the container settings
+  local a="" wu="${WINDOWS_UPDATE_DRIVERS:-true}" oem="${OEM_DRIVERS:-false}"
+  [ "${wu,,}" = true ] && a+=" -WindowsUpdate"
+  [ "${oem,,}" = true ] && a+=" -Oem"
+  echo "$a"
+}
+served_path(){  # served_path FILE -> echoes the path to bind (a served copy, or FILE itself)
+  local f="$1" out tmp stats pe=0 flc=0 drv="" what=()
+  grep -qF "$PE_CALL" "$f" 2>/dev/null && pe=1
+  if [ -f "$DRIVERS_STAGED" ] && [ -n "$(drivers_args)" ] && grep -qF '<FirstLogonCommands>' "$f" 2>/dev/null; then
+    flc=1
+    drv="<CommandLine>powershell.exe -WindowStyle \"Normal\" -ExecutionPolicy \"Bypass\" -NoProfile -File \"C:\\Windows\\Setup\\Scripts\\iventoy-drivers.ps1\"$(drivers_args)</CommandLine>"
   fi
+  [ "$pe" = 1 ] || [ "$flc" = 1 ] || { echo "$f"; return; }
+  out="$SERVED_DIR/$(basename "$f")"; tmp="$out.tmp"; stats="$out.stats"
+  mkdir -p "$SERVED_DIR"
+  # One pass: guard the pe.cmd call (exactly one expected); inside <FirstLogonCommands>,
+  # shift every <Order> down by one and insert the driver command as Order 1.
+  OLD="$PE_CALL" NEW="$PE_GUARD" PE="$pe" FLC="$flc" DRV="$drv" awk '
+    BEGIN { o = ENVIRON["OLD"]; n = ENVIRON["NEW"]; pe = ENVIRON["PE"] + 0; flc = ENVIRON["FLC"] + 0; drv = ENVIRON["DRV"] }
+    pe { i = index($0, o); if (i) { pc++; $0 = substr($0, 1, i - 1) n substr($0, i + length(o)) } }
+    flc && /<\/FirstLogonCommands>/ { inblk = 0 }
+    flc && inblk && match($0, /<Order>[0-9]+<\/Order>/) {
+      num = substr($0, RSTART + 7, RLENGTH - 15) + 1
+      $0 = substr($0, 1, RSTART - 1) "<Order>" num "</Order>" substr($0, RSTART + RLENGTH)
+    }
+    { print }
+    flc && /<FirstLogonCommands>/ {
+      fc++; inblk = 1
+      match($0, /^[ \t]*/); ind = substr($0, 1, RLENGTH)
+      print ind "\t<SynchronousCommand wcm:action=\"add\">"
+      print ind "\t\t<Order>1</Order>"
+      print ind "\t\t" drv
+      print ind "\t</SynchronousCommand>"
+    }
+    END { printf "%d %d\n", pc, fc > "/dev/stderr" }' "$f" > "$tmp" 2> "$stats"
+  read -r pc fc < "$stats" 2>/dev/null; rm -f "$stats"
+  if { [ "$pe" = 1 ] && [ "${pc:-0}" != 1 ]; } || { [ "$flc" = 1 ] && [ "${fc:-0}" != 1 ]; }; then
+    rm -f "$tmp"
+    log "WARNING: $(basename "$f") has an unexpected layout (pe.cmd calls: ${pc:-?}, FirstLogonCommands blocks: ${fc:-?}); serving it unchanged"
+    echo "$f"; return
+  fi
+  [ "$pe" = 1 ] && what+=("its pe.cmd call guarded against iVentoy's early wpeinit pass")
+  [ "$flc" = 1 ] && what+=("the driver stage ($(drivers_args | sed 's/^ //')) added to its first logon")
+  # Rewrite only on a real change, so an unchanged copy keeps its timestamp (no PXE restart).
+  if cmp -s "$tmp" "$out"; then rm -f "$tmp"
+  else mv -f "$tmp" "$out"; log "serving $(basename "$f") with $(IFS=';'; echo "${what[*]}" | sed 's/;/ and /')"; fi
+  echo "$out"
 }
 
 # ---------------------------------------------------------------- desired state

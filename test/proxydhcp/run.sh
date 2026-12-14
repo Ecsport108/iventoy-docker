@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Checks winpxe-proxydhcp end to end over a virtual cable between two network namespaces:
+# a 64-bit UEFI DISCOVER gets an offer, the port-4011 REQUEST gets the right boot file (the
+# default, then the fallback once the device is on the list), and a legacy-BIOS request gets
+# nothing. Needs root (namespaces) and perl. Usage: sudo bash test/proxydhcp/run.sh
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+responder="$here/../../winpxe/winpxe-proxydhcp"
+client="$here/client.pl"
+work=$(mktemp -d)
+srv=pxtest-srv cli=pxtest-cli
+cleanup(){
+  [ -n "${rpid:-}" ] && kill "$rpid" 2>/dev/null || true
+  ip netns del $srv 2>/dev/null || true; ip netns del $cli 2>/dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+ip netns add $srv; ip netns add $cli
+ip link add pxt0 type veth peer name pxt1
+ip link set pxt0 netns $srv; ip link set pxt1 netns $cli
+ip -n $srv addr add 10.99.0.1/24 dev pxt0; ip -n $srv link set pxt0 up; ip -n $srv link set lo up
+ip -n $cli addr add 10.99.0.2/24 dev pxt1; ip -n $cli link set pxt1 up; ip -n $cli link set lo up
+# Broadcasts to 255.255.255.255 leave by the default route.
+ip -n $cli route add default dev pxt1; ip -n $srv route add default dev pxt0
+
+mkdir -p "$work/tftp" "$work/fallback"
+touch "$work/tftp/bootmgfw.efi" "$work/tftp/bootmgfw-fallback.efi"
+# The responder reads its fallback list from /config/boot-fallback; point it at a test folder.
+sed "s#'/config/boot-fallback'#'$work/fallback'#" "$responder" > "$work/responder"
+ip netns exec $srv perl "$work/responder" 10.99.0.1 "$work/tftp" > "$work/log" 2>&1 &
+rpid=$!
+sleep 1
+
+fail=0
+check(){  # check NAME EXPECTED ARGS...
+  local name=$1 want=$2; shift 2
+  local got; got=$(ip netns exec $cli perl "$client" "$@" 2>&1 || true)
+  if [ "$got" = "$want" ]; then echo "ok    $name"; else echo "FAIL  $name: expected '$want', got '$got'"; fail=1; fi
+}
+check "UEFI x64 gets the default boot manager" "offer ack bootmgfw.efi" 52:54:00:00:00:01 7
+check "UEFI x64 (arch 9) is answered too"      "offer ack bootmgfw.efi" 52:54:00:00:00:02 9
+echo "52:54:00:00:00:01,set:fallback" > "$work/fallback/52-54-00-00-00-01"
+check "a listed device gets the fallback"      "offer ack bootmgfw-fallback.efi" 52:54:00:00:00:01 7
+check "legacy BIOS gets no answer"             "no offer" 52:54:00:00:00:03 0
+grep -q '^proxydhcp skip 52:54:00:00:00:03 legacy-BIOS$' "$work/log" \
+  && echo "ok    legacy BIOS is logged" || { echo "FAIL  legacy BIOS not logged"; fail=1; }
+echo "--- responder log"; cat "$work/log"
+exit $fail

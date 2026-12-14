@@ -1,0 +1,150 @@
+#!/usr/bin/perl
+# winpxe-proxydhcp -- answers network-boot (PXE) requests from 64-bit UEFI devices with the boot
+# manager to load over TFTP, next to the network's own DHCP server (proxy DHCP). It hands out
+# no addresses and answers nothing else.
+#
+# The exchange, packet for packet the one dnsmasq's proxy mode uses:
+#   port 67:   device broadcasts DHCPDISCOVER (vendor class "PXEClient")
+#              -> DHCPOFFER: just "PXE server here" (server id, vendor class, the device's GUID)
+#   port 4011: device asks this server directly (DHCPREQUEST)
+#              -> DHCPACK: the boot file name and this server's address for TFTP
+# Ordinary UDP sockets only: no raw sockets, no network configuration, so no NET_ADMIN or
+# NET_RAW (binding ports 67 and 4011 needs NET_BIND_SERVICE, or unprivileged low ports).
+#
+# Which boot manager a device gets: bootmgfw-fallback.efi when its MAC address is in
+# FALLBACK_BOOT_MACS or has a file in /config/boot-fallback/ (and that file exists in the TFTP
+# folder), otherwise bootmgfw.efi.
+#
+# Writes one line per answer to stdout, read by winpxe-watch:
+#   proxydhcp offer MAC
+#   proxydhcp boot MAC IP FILE
+#   proxydhcp skip MAC REASON
+#
+# Usage: winpxe-proxydhcp SERVER_IP TFTP_ROOT
+use strict;
+use warnings;
+use Socket qw(:DEFAULT inet_aton inet_ntoa);
+use IO::Handle;
+
+my ($server_ip, $tftp_root) = @ARGV;
+die "usage: winpxe-proxydhcp SERVER_IP TFTP_ROOT\n" unless $server_ip && $tftp_root;
+my $server = inet_aton($server_ip) or die "winpxe-proxydhcp: bad server address $server_ip\n";
+my $fallback_dir = '/config/boot-fallback';
+my $magic = pack('C4', 99, 130, 83, 99);
+STDOUT->autoflush(1);
+
+sub norm_mac { my $m = lc shift; $m =~ tr/-/:/; return $m =~ /^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/ ? $m : undef }
+my %env_fallback = map { my $m = norm_mac($_); defined $m ? ($m => 1) : () }
+                   split /[\s,]+/, ($ENV{FALLBACK_BOOT_MACS} // '');
+
+sub listen_udp {
+    my $port = shift;
+    socket(my $s, PF_INET, SOCK_DGRAM, getprotobyname('udp')) or die "socket: $!\n";
+    setsockopt($s, SOL_SOCKET, SO_REUSEADDR, 1) or die "SO_REUSEADDR: $!\n";
+    setsockopt($s, SOL_SOCKET, SO_BROADCAST, 1) or die "SO_BROADCAST: $!\n";
+    # Port 67 must be bound to every address to hear broadcasts.
+    bind($s, sockaddr_in($port, INADDR_ANY)) or die "winpxe-proxydhcp: cannot use UDP port $port: $!\n";
+    return $s;
+}
+my $s67   = listen_udp(67);
+my $s4011 = listen_udp(4011);
+
+sub parse {  # BOOTP/DHCP packet -> hash, or undef
+    my $p = shift;
+    return undef if length($p) < 240 || substr($p, 236, 4) ne $magic;
+    my %d;
+    @d{qw(op htype hlen)} = unpack('C3', $p);
+    return undef unless $d{op} == 1 && $d{htype} == 1 && $d{hlen} == 6;
+    $d{xid}    = substr($p, 4, 4);
+    $d{flags}  = unpack('n', substr($p, 10, 2));
+    $d{ciaddr} = substr($p, 12, 4);
+    $d{chaddr} = substr($p, 28, 16);
+    $d{mac}    = join ':', map { sprintf '%02x', $_ } unpack('C6', $d{chaddr});
+    my $i = 240;
+    while ($i < length $p) {
+        my $code = ord substr($p, $i, 1);
+        last if $code == 255;
+        if ($code == 0) { $i++; next }
+        last if $i + 1 >= length $p;
+        my $len = ord substr($p, $i + 1, 1);
+        $d{opt}{$code} = substr($p, $i + 2, $len);
+        $i += 2 + $len;
+    }
+    return \%d;
+}
+
+sub opt { my ($code, $val) = @_; return pack('CC', $code, length $val) . $val }
+
+sub reply {  # reply REQUEST TYPE FILE -> packet
+    my ($d, $type, $file) = @_;
+    my $p = pack('CCCC', 2, 1, 6, 0) . $d->{xid} . pack('nn', 0, $d->{flags} & 0x8000)
+          . $d->{ciaddr} . ("\0" x 4) . $server . ("\0" x 4) . $d->{chaddr};
+    my $sname = $type == 5 ? $server_ip : '';
+    $p .= pack('a64', $sname) . pack('a128', $file // '') . $magic;
+    $p .= opt(53, chr $type) . opt(54, $server) . opt(60, 'PXEClient');
+    $p .= opt(97, $d->{opt}{97}) if defined $d->{opt}{97};
+    $p .= chr(255);
+    $p .= "\0" x (300 - length $p) if length $p < 300;
+    return $p;
+}
+
+sub boot_file {
+    my $mac = shift;
+    my $fallback = $env_fallback{$mac};
+    if (!$fallback && opendir(my $dh, $fallback_dir)) {
+        for my $f (grep { !/^\./ } readdir $dh) {
+            open(my $fh, '<', "$fallback_dir/$f") or next;
+            my $line = <$fh> // ''; close $fh;
+            my ($m) = split /,/, $line;
+            if (defined $m && (norm_mac($m) // '') eq $mac) { $fallback = 1; last }
+        }
+        closedir $dh;
+    }
+    return ($fallback && -f "$tftp_root/bootmgfw-fallback.efi") ? 'bootmgfw-fallback.efi' : 'bootmgfw.efi';
+}
+
+my %skipped;  # MAC -> time of the last "skip" line (one per device and hour)
+sub skip {
+    my ($mac, $why) = @_;
+    return if ($skipped{$mac} // 0) > time - 3600;
+    $skipped{$mac} = time;
+    print "proxydhcp skip $mac $why\n";
+}
+
+sub wanted {  # a 64-bit UEFI network boot?
+    my $d = shift;
+    my $vc = $d->{opt}{60} // '';
+    return 0 unless $vc =~ /^PXEClient/;
+    my $arch = defined $d->{opt}{93} && length($d->{opt}{93}) >= 2 ? unpack('n', $d->{opt}{93}) : -1;
+    if ($arch != 7 && $arch != 9) {
+        skip($d->{mac}, $arch == 0 ? 'legacy-BIOS' : "architecture-$arch");
+        return 0;
+    }
+    return 1;
+}
+
+while (1) {
+    my $rin = '';
+    vec($rin, fileno($s67), 1) = 1;
+    vec($rin, fileno($s4011), 1) = 1;
+    next unless select(my $rout = $rin, undef, undef, undef) > 0;
+    for my $s ($s67, $s4011) {
+        next unless vec($rout, fileno($s), 1);
+        my $from = recv($s, my $p, 1500, 0);
+        next unless defined $from;
+        my $d = parse($p) or next;
+        my $type = defined $d->{opt}{53} ? ord $d->{opt}{53} : 0;
+        next unless wanted($d);
+        if ($s == $s67) {
+            next unless $type == 1;   # DISCOVER; the network's DHCP server handles the rest
+            send($s67, reply($d, 2), 0, sockaddr_in(68, INADDR_BROADCAST));
+            print "proxydhcp offer $d->{mac}\n";
+        } else {
+            next unless $type == 3;   # REQUEST to this server: answer where it came from
+            my $file = boot_file($d->{mac});
+            send($s4011, reply($d, 5, $file), 0, $from);
+            my (undef, $ip) = sockaddr_in($from);
+            print "proxydhcp boot $d->{mac} " . inet_ntoa($ip) . " $file\n";
+        }
+    }
+}

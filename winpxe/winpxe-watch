@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# winpxe-watch -- reads the network-boot log on stdin (winpxe-proxydhcp's answers and dnsmasq's
+# TFTP lines) and writes a readable account of each network boot to the container log. With
+# AUTO_FALLBACK=true it also spots devices whose firmware refused the boot manager under
+# Secure Boot, and gives them the other one from their next network boot on.
+#
+# How a refusal shows: a device downloads bootmgfw.efi (clients first open each file just to
+# learn its size, then abort; dnsmasq logs the abort and a "sent" for that probe), then
+# its firmware checks the signature. If the check passes, the boot manager runs and at once
+# asks for its boot configuration (\boot\bcd). A device that downloaded a boot manager but
+# asked for nothing within GRACE seconds was refused (or switched off at that moment, which
+# costs no more than one boot with the other boot manager).
+#
+# The fallback list is /config/boot-fallback: one file per device ("<mac>,set:fallback"),
+# read by winpxe-proxydhcp at each request. Entries expire (see the entrypoint), so a device
+# that was updated in the meantime goes back to the default boot manager.
+set -u
+FALLBACK_DIR=/config/boot-fallback
+ERAS_FILE=/config/serve/.eras
+GRACE=30
+RERUN=300   # seconds after its boot manager ran in which a client's re-download is ignored
+auto="${AUTO_FALLBACK:-false}"; auto="${auto,,}"
+full="${PXE_LOG:-}"; full="${full,,}"
+
+say(){ echo "[pxe] $*" >&2; }
+eras(){ read -r def fb < "$ERAS_FILE" 2>/dev/null; echo "${def:-?} ${fb:-}"; }
+
+declare -A ip_mac pend_t pend_kind ran probe
+mac_of(){
+  if [ -n "${ip_mac[$1]:-}" ]; then echo "${ip_mac[$1]}"
+  else ip neigh show "$1" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "lladdr") {print $(i + 1); exit}}'; fi
+}
+accepted(){  # accepted IP: its boot manager passed Secure Boot and asked for its configuration
+  say "$1: boot manager accepted by Secure Boot and running"
+  ran[$1]=$(date +%s); unset "pend_t[$1]" "pend_kind[$1]"
+}
+refused(){  # refused IP KIND
+  local ip="$1" kind="$2" mac def fb
+  mac=$(mac_of "$ip"); read -r def fb <<<"$(eras)"
+  if [ "$kind" = default ]; then
+    say "$ip${mac:+ ($mac)}: Secure Boot refused the $def boot manager (it downloaded it and asked for nothing more)"
+    if [ "$auto" != true ]; then
+      say "  add ${mac:-its MAC address} to FALLBACK_BOOT_MACS to give it the ${fb:-other} boot manager"
+    elif [ -z "$fb" ]; then
+      say "  the ISO has no boot manager for the other certificates, so there is nothing to fall back to"
+    elif [ -n "$mac" ]; then
+      echo "$mac,set:fallback" > "$FALLBACK_DIR/${mac//:/-}"
+      say "  it gets the $fb boot manager from its next network boot (added to the fallback list)"
+    else
+      say "  its MAC address is unknown here, so it was not added to the fallback list"
+    fi
+  else
+    say "$ip${mac:+ ($mac)}: Secure Boot also refused the ${fb:-fallback} boot manager. Check its Secure Boot settings"
+    say "  (a firmware update or 'restore factory keys' usually fixes this); it is off the fallback list again"
+    [ -n "$mac" ] && rm -f "$FALLBACK_DIR/${mac//:/-}"
+  fi
+}
+
+while :; do
+  if IFS= read -r -t 5 line; then
+    if [ "$full" = full ]; then
+      case "$line" in proxydhcp*) echo "[proxydhcp] ${line#proxydhcp }" >&2 ;; *) echo "[dnsmasq] $line" >&2 ;; esac
+    fi
+    case "$line" in
+      "proxydhcp boot "*)
+        # "proxydhcp boot MAC IP FILE": a new network boot of this device
+        set -- $line; mac=$3 ip=$4 f=$5
+        ip_mac[$ip]=$mac; unset "ran[$ip]" "pend_t[$ip]" "pend_kind[$ip]"
+        read -r def fb <<<"$(eras)"
+        say "$mac: network boot, offered the $([ "$f" = bootmgfw-fallback.efi ] && echo "$fb" || echo "$def") boot manager" ;;
+      "proxydhcp skip "*)
+        set -- $line
+        say "$3: network boot ignored: not a 64-bit UEFI device (${4//-/ })" ;;
+      "proxydhcp "*) ;;
+      "winpxe-proxydhcp: "*|"dnsmasq: "*)
+        echo "$line" >&2 ;;   # fatal start-up errors
+      *"dnsmasq-tftp"*"error "*" received from "*)
+        probe[${line##* }]=1 ;;   # a size probe ends with an abort, then dnsmasq logs "sent"
+      *"dnsmasq-tftp"*"sent "*" to "*)
+        ip=${line##* to }
+        if [ -n "${probe[$ip]:-}" ]; then
+          unset "probe[$ip]"        # just the probe
+        else case "$line" in
+          *"/bootmgfw.efi to "*|*"/bootmgfw-fallback.efi to "*)
+            # The running boot manager reads its own file again: not a new boot.
+            if [ $(( $(date +%s) - ${ran[$ip]:-0} )) -ge $RERUN ]; then
+              k=default; [[ "$line" == *bootmgfw-fallback.efi* ]] && k=fallback
+              pend_t[$ip]=$(date +%s); pend_kind[$ip]=$k; unset "ran[$ip]"
+            fi ;;
+          *"/sources/boot.wim to "*)
+            say "$ip: WinPE downloaded; it installs from the share next" ;;
+          *"/bcd to "*)
+            [ -n "${pend_t[$ip]:-}" ] && accepted "$ip" ;;
+        esac; fi ;;
+      *"/bcd not found for "*)
+        ip=${line##* }
+        [ -n "${pend_t[$ip]:-}" ] && accepted "$ip" ;;
+      *"dnsmasq"*"error"*|*"dnsmasq"*"failed"*|*"dnsmasq"*"warning"*|*"dnsmasq"*"started"*|*"bad "*)
+        # Size probes and the boot manager looking for optional files are normal.
+        case "$line" in
+          *"User aborted the transfer"*|*"TFTP Aborted"*|*"failed sending"*) ;;
+          *) [ "$full" = full ] || echo "$line" >&2 ;;
+        esac ;;
+    esac
+  else
+    [ $? -gt 128 ] || exit 0    # end of input: the services stopped
+  fi
+  now=$(date +%s)
+  for ip in "${!pend_t[@]}"; do
+    if [ $(( now - pend_t[$ip] )) -ge $GRACE ]; then
+      k=${pend_kind[$ip]}; unset "pend_t[$ip]" "pend_kind[$ip]"
+      refused "$ip" "$k"
+    fi
+  done
+done

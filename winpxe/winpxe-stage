@@ -1,0 +1,365 @@
+#!/usr/bin/env bash
+# winpxe-stage -- build what the PXE services serve, from a stock Windows ISO, your answer
+# file and the injection content. Safe to re-run: only what changed is rebuilt, and every
+# file is swapped in whole, so a device that is booting never sees a half-written one.
+#
+#   /config/serve/tftp/    (TFTP, read by the device's firmware and the Windows boot manager)
+#     bootmgfw.efi           the default boot manager (BOOT_MANAGER era)
+#     bootmgfw-fallback.efi  the other era's boot manager, for devices on the fallback list
+#     en-us/... .mui         their text resources (every language on the ISO)
+#     boot/bcd               the ISO's boot configuration: menu or auto, no Tools entries
+#     boot/boot.sdi, efi/microsoft/boot/fonts/
+#     sources/boot.wim       the ISO's Windows Setup PE, plus \pxe\start.cmd, winpeshl.ini,
+#                            the served answer file and the WinPE drivers
+#   /config/serve/share/   (SMB share "install", mapped as Z: in WinPE)
+#     sources/install.*      the ISO's install image
+#     autounattend.xml       the served answer file
+#     $OEM$\, $WinPEPackage$\  the software stage, your software, enroll.ppkg, ...
+#   /config/serve/dnsmasq.conf, smb.conf
+#
+# Nothing on the ISO is changed: files are copied out of it, and WinPE is a copy.
+#
+# Environment: SERVER_IP (else the container's address), AUTO_INSTALL (menu|auto),
+# BOOT_MANAGER (2023|2011), FALLBACK_BOOT_MACS, BLOCK_FIRMWARE_INSTALLERS and the software
+# stage settings (read through iventoy-software-args).
+#
+# Exit: 0 served content is current; 3 nothing to serve yet (no ISO); 1 error (the
+# previous content stays in place).
+set -uo pipefail
+umask 022
+
+CONFIG=/config
+ISO_DIR=/iso
+SERVE="$CONFIG/serve"
+TFTP="$SERVE/tftp"; SHARE="$SERVE/share"; BASE="$SERVE/base"; WORK="$SERVE/work"
+INJ="$CONFIG/injection/injection.zip"
+ANSWER_DIR="$CONFIG/autoinstall"
+STAGE_SRC="$CONFIG/software-inject"          # the software stage, from the entrypoint
+FALLBACK_DIR="$CONFIG/boot-fallback"         # devices given the fallback boot manager
+SMB_PASS_FILE="$CONFIG/.smb-password"
+BOOTMGR_GUID='{9dea862c-5cdd-4e70-acc1-f32b344d4795}'
+
+log(){ echo "[winpxe-stage] $*" >&2; }
+fail(){ log "ERROR: $*"; exit 1; }
+fp(){ sha256sum | cut -c1-32; }
+mkdir -p "$TFTP" "$SHARE" "$WORK" "$FALLBACK_DIR"
+
+# ---------------------------------------------------------------- server address
+SERVER_IP="${SERVER_IP:-}"
+if [ -z "$SERVER_IP" ]; then
+  SERVER_IP=$(ip -4 -o addr show scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4; exit}')
+fi
+[[ "$SERVER_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "could not work out this server's IPv4 address; set SERVER_IP"
+IFACE=$(ip -4 -o addr show 2>/dev/null | awk -v ip="$SERVER_IP" '{a=$4; sub(/\/.*/, "", a); if (a == ip) {print $2; exit}}')
+[ -n "$IFACE" ] || fail "SERVER_IP $SERVER_IP is not an address of this container"
+
+# ---------------------------------------------------------------- the ISO
+iso=""
+if [ -f "$ISO_DIR/Windows11.iso" ]; then iso="$ISO_DIR/Windows11.iso"
+else
+  mapfile -t isos < <(find "$ISO_DIR" -maxdepth 1 -type f -iname '*.iso' 2>/dev/null | sort)
+  case ${#isos[@]} in
+    0) log "no Windows ISO in the ISO folder yet; nothing to serve"; exit 3 ;;
+    1) iso="${isos[0]}" ;;
+    *) log "several ISOs in the ISO folder and none named Windows11.iso; rename the one to serve"; exit 3 ;;
+  esac
+fi
+# The stamp also names the layout of base/, so an image update that changes it extracts again.
+iso_stamp="layout2 $(stat -c '%n %s %Y' "$iso")"
+
+signer_era(){  # signer_era FILE -> 2011 | 2023 | (nothing: not a Microsoft Windows boot manager)
+  # The issuer of the "Microsoft Windows" signing certificate. (osslsigncode writes names as
+  # "CN=..., O=..." or "/C=.../CN=..." depending on its version.) The firmware does the
+  # real signature check; this only tells the two kinds apart.
+  local issuer
+  issuer=$(osslsigncode verify -in "$1" 2>/dev/null | awk '
+    /Subject:/ && /CN ?= ?Microsoft Windows([,\/]|$)/ { want = 1; next }
+    want && /Issuer *:/ { print; exit }')
+  case "$issuer" in
+    *"CN=Windows UEFI CA 2023"*|*"CN = Windows UEFI CA 2023"*) echo 2023 ;;
+    *"Windows Production PCA 2011"*) echo 2011 ;;
+  esac
+}
+
+extract_base(){
+  local new="$SERVE/base.new" bi era f lang img
+  rm -rf "$new"; mkdir -p "$new"
+  log "reading $(basename "$iso")"
+  7z x -y -bso0 -bse0 -bsp0 -o"$new/iso" "$iso" efi/boot/bootx64.efi efi/microsoft/boot/bcd \
+     'efi/microsoft/boot/fonts/*' boot/boot.sdi sources/boot.wim >/dev/null 2>&1
+  for f in efi/boot/bootx64.efi efi/microsoft/boot/bcd boot/boot.sdi sources/boot.wim; do
+    [ -f "$new/iso/$f" ] || { rm -rf "$new"; fail "$(basename "$iso") has no $f; it is not a Windows 64-bit UEFI install ISO"; }
+  done
+  # WinPE: only the image the ISO boots (Windows Setup), which is all the install needs.
+  bi=$(wiminfo "$new/iso/sources/boot.wim" --header 2>/dev/null | awk -F'= ' '/^Boot Index/{print $2+0}')
+  [ "${bi:-0}" -gt 0 ] || bi=$(wiminfo "$new/iso/sources/boot.wim" | awk '/^Image Count/{print $3+0}')
+  wimexport "$new/iso/sources/boot.wim" "$bi" "$new/winpe.wim" --boot >/dev/null \
+    || { rm -rf "$new"; fail "could not copy WinPE out of boot.wim"; }
+  rm -f "$new/iso/sources/boot.wim"
+  # Boot managers. The ISO's bootx64.efi, and the copy Windows keeps in WinPE for the 2023
+  # certificates (EFI_EX), each with its text resources. Each is named by who signed it.
+  mkdir -p "$new/bm/2011" "$new/bm/2023" "$new/ex"
+  wimextract "$new/winpe.wim" 1 /Windows/Boot/EFI /Windows/Boot/EFI_EX --dest-dir="$new/ex" --no-acls >/dev/null 2>&1 || true
+  # WinPE's copies first: their language files sit next to them (the ISO's bootx64.efi has none).
+  for f in "$new/ex/EFI/bootmgfw.efi" "$new/ex/EFI_EX/bootmgfw_EX.efi" "$new/iso/efi/boot/bootx64.efi"; do
+    [ -f "$f" ] || continue
+    era=$(signer_era "$f"); [ -n "$era" ] || continue
+    [ -f "$new/bm/$era/bootmgfw.efi" ] && continue
+    cp "$f" "$new/bm/$era/bootmgfw.efi"
+    # Text resources: <lang>/<name>.mui next to the boot manager in WinPE.
+    for lang in "$(dirname "$f")"/*/; do
+      img="$lang$(basename "$f").mui"; [ -f "$img" ] || continue
+      mkdir -p "$new/bm/$era/mui/$(basename "$lang" | tr 'A-Z' 'a-z')"
+      cp "$img" "$new/bm/$era/mui/$(basename "$lang" | tr 'A-Z' 'a-z')/"
+    done
+  done
+  rm -rf "$new/ex"
+  [ -f "$new/bm/2011/bootmgfw.efi" ] || [ -f "$new/bm/2023/bootmgfw.efi" ] \
+    || { rm -rf "$new"; fail "no Microsoft-signed boot manager found on $(basename "$iso")"; }
+  for era in 2011 2023; do
+    if [ -f "$new/bm/$era/bootmgfw.efi" ]; then log "boot manager signed for the $era certificates: found"
+    else rmdir "$new/bm/$era/mui" "$new/bm/$era" 2>/dev/null; log "boot manager signed for the $era certificates: not on this ISO"; fi
+  done
+  # The install image goes straight into the share, swapped in below.
+  rm -rf "$SHARE/sources.new"; mkdir -p "$SHARE/sources.new"
+  log "copying the install image to the share (several GB)"
+  7z x -y -bso0 -bse0 -bsp0 -o"$SHARE/sources.new" "$iso" 'sources/install.*' >/dev/null 2>&1
+  mv "$SHARE/sources.new/sources/"* "$SHARE/sources.new/" 2>/dev/null; rmdir "$SHARE/sources.new/sources" 2>/dev/null
+  [ -n "$(ls "$SHARE/sources.new" 2>/dev/null)" ] || { rm -rf "$new" "$SHARE/sources.new"; fail "$(basename "$iso") has no sources/install.wim, .esd or .swm"; }
+  echo "$iso_stamp" > "$new/.iso-stamp"
+  rm -rf "$BASE"; mv "$new" "$BASE"
+  rm -rf "$SHARE/sources.old"; [ -d "$SHARE/sources" ] && mv "$SHARE/sources" "$SHARE/sources.old"
+  mv "$SHARE/sources.new" "$SHARE/sources"; rm -rf "$SHARE/sources.old"
+  log "install image: $(cd "$SHARE/sources" && ls | paste -sd' ')"
+}
+[ "$(cat "$BASE/.iso-stamp" 2>/dev/null)" = "$iso_stamp" ] && [ -d "$SHARE/sources" ] || extract_base
+
+# ---------------------------------------------------------------- boot managers
+want="${BOOT_MANAGER:-2023}"; want="${want//[[:space:]]/}"
+case "$want" in 2011|2023) ;; *) log "BOOT_MANAGER='$want' is not 2023 or 2011; using 2023"; want=2023 ;; esac
+other=$([ "$want" = 2023 ] && echo 2011 || echo 2023)
+if [ ! -f "$BASE/bm/$want/bootmgfw.efi" ]; then
+  log "WARNING: this ISO has no boot manager for the $want certificates; serving the $other one to every device"
+  want=$other; other=""
+elif [ ! -f "$BASE/bm/$other/bootmgfw.efi" ]; then other=""; fi
+put(){  # put SRC DEST -> replace DEST with SRC only when they differ (atomic)
+  mkdir -p "$(dirname "$2")"
+  cmp -s "$1" "$2" 2>/dev/null && return 0
+  cp "$1" "$2.new" && mv -f "$2.new" "$2"
+}
+put "$BASE/bm/$want/bootmgfw.efi" "$TFTP/bootmgfw.efi"
+if [ -n "$other" ]; then put "$BASE/bm/$other/bootmgfw.efi" "$TFTP/bootmgfw-fallback.efi"
+else rm -f "$TFTP/bootmgfw-fallback.efi"; fi
+for era_name in "$want:bootmgfw.efi" "$other:bootmgfw-fallback.efi"; do
+  era=${era_name%%:*} name=${era_name#*:}; [ -n "$era" ] || continue
+  for d in "$BASE/bm/$era/mui"/*/; do
+    [ -d "$d" ] || continue
+    put "$d$(ls "$d" | head -n1)" "$TFTP/$(basename "$d")/$name.mui"
+  done
+done
+put "$BASE/iso/boot/boot.sdi" "$TFTP/boot/boot.sdi"
+for f in "$BASE/iso/efi/microsoft/boot/fonts"/*; do [ -f "$f" ] && put "$f" "$TFTP/efi/microsoft/boot/fonts/$(basename "$f")"; done
+
+# ---------------------------------------------------------------- boot configuration (BCD)
+mode="${AUTO_INSTALL:-menu}"; mode="${mode,,}"
+case "$mode" in menu|auto) ;; *) log "AUTO_INSTALL='$mode' is not menu or auto; using menu"; mode=menu ;; esac
+utf16hex(){ printf '%s' "$1" | iconv -t UTF-16LE | od -An -v -tx1 | tr -s ' \n' ',' | sed 's/^,//; s/,$//'; }
+bcd=$(mktemp); cp "$BASE/iso/efi/microsoft/boot/bcd" "$bcd"
+def=$(hivexget "$bcd" "\\Objects\\$BOOTMGR_GUID\\Elements\\23000003" Element 2>/dev/null | tr -d '\0')
+[[ "$def" =~ ^\{[0-9a-f-]{36}\}$ ]] || { rm -f "$bcd"; fail "the ISO's boot configuration has no default entry"; }
+{
+  echo 'Windows Registry Editor Version 5.00'
+  echo
+  # No Tools section (Windows Memory Diagnostic is not served).
+  echo "[-\\Objects\\$BOOTMGR_GUID\\Elements\\24000010]"
+  echo
+  echo "[\\Objects\\$def\\Elements\\12000004]"
+  echo "\"Element\"=hex(1):$(utf16hex "Install Windows (erases this computer's disk)"),00,00"
+  echo
+  if [ "$mode" = menu ]; then
+    # Show the menu and wait for someone to press Enter: nothing installs by itself.
+    echo "[\\Objects\\$BOOTMGR_GUID\\Elements\\26000020]"; echo '"Element"=hex(3):01'; echo
+    echo "[-\\Objects\\$BOOTMGR_GUID\\Elements\\25000004]"
+  else
+    echo "[-\\Objects\\$BOOTMGR_GUID\\Elements\\26000020]"; echo
+    echo "[\\Objects\\$BOOTMGR_GUID\\Elements\\25000004]"; echo '"Element"=hex(3):00,00,00,00,00,00,00,00'
+  fi
+} > "$WORK/bcd.reg"
+hivexregedit --merge "$bcd" "$WORK/bcd.reg" >/dev/null 2>&1 || { rm -f "$bcd"; fail "could not edit the boot configuration"; }
+put "$bcd" "$TFTP/boot/bcd"; rm -f "$bcd"
+
+# ---------------------------------------------------------------- answer file
+answer=""
+if [ -f "$ANSWER_DIR/autounattend.xml" ]; then answer="$ANSWER_DIR/autounattend.xml"
+else
+  mapfile -t xmls < <(find "$ANSWER_DIR" -maxdepth 1 -type f -iname '*.xml' 2>/dev/null | sort)
+  [ ${#xmls[@]} -eq 1 ] && answer="${xmls[0]}"
+  [ ${#xmls[@]} -gt 1 ] && log "several answer files and none named autounattend.xml; serving Windows Setup without one"
+fi
+served="$WORK/autounattend.xml"
+if [ -n "$answer" ]; then
+  opts=()
+  v="${BLOCK_FIRMWARE_INSTALLERS:-false}"; [ "${v,,}" = true ] && opts+=(--block-wpbt)
+  if [ -f "$STAGE_SRC/\$OEM\$/\$\$/Setup/Scripts/iventoy-software.ps1" ]; then
+    cmd=$(iventoy-software-args --command 2>/dev/null); [ -n "$cmd" ] && opts+=(--first-logon "$cmd")
+  fi
+  rc=0; res=$(answerfile-build "${opts[@]}" "$answer" "$served") || rc=$?
+  case $rc in
+    0) [[ "$res" == changed* ]] && log "answer file: served copy updated (${res#changed })" ;;
+    3) cmp -s "$answer" "$served" || cp "$answer" "$served" ;;
+    *) cp "$answer" "$served"; log "WARNING: serving $(basename "$answer") without the additions" ;;
+  esac
+  chmod 0644 "$served"
+  # Schneegans files install through their own pe.cmd, which wpeinit runs; any other answer
+  # file goes through Windows Setup.
+  grep -qF 'X:\pe.cmd' "$served" && runner=pe || runner=setup
+else
+  rm -f "$served"; runner=none
+fi
+
+# ---------------------------------------------------------------- injection content
+# $WinPEDriver$ goes into WinPE (storage and network drivers are needed before the share is
+# reachable); everything else is served from the share.
+inj_dir="$WORK/injection"
+inj_stamp=$( { stat -c '%s %Y' "$INJ" 2>/dev/null; } )
+if [ "$(cat "$WORK/.injection-stamp" 2>/dev/null)" != "$inj_stamp" ]; then
+  rm -rf "$inj_dir"
+  if [ -f "$INJ" ]; then
+    mkdir -p "$inj_dir" && unzip -q -o "$INJ" -d "$inj_dir" || { rm -rf "$inj_dir"; fail "could not read $INJ"; }
+  fi
+  echo "$inj_stamp" > "$WORK/.injection-stamp"
+fi
+drivers="$inj_dir/\$WinPEDriver\$"
+
+# The share: the software stage first, then the injection content over it (so a managed
+# enroll.ppkg wins), mirrored so removed files disappear too.
+oem_src=()
+[ -d "$STAGE_SRC/\$OEM\$" ] && oem_src+=("$STAGE_SRC/\$OEM\$/")
+[ -d "$inj_dir/\$OEM\$" ] && oem_src+=("$inj_dir/\$OEM\$/")
+if [ ${#oem_src[@]} -gt 0 ]; then
+  mkdir -p "$SHARE/\$OEM\$"; rsync -a --copy-dirlinks --delete "${oem_src[@]}" "$SHARE/\$OEM\$/"
+else rm -rf "$SHARE/\$OEM\$"; fi
+if [ -d "$inj_dir/\$WinPEPackage\$" ]; then mkdir -p "$SHARE/\$WinPEPackage\$"; rsync -a --delete "$inj_dir/\$WinPEPackage\$/" "$SHARE/\$WinPEPackage\$/"
+else rm -rf "$SHARE/\$WinPEPackage\$"; fi
+if [ -f "$served" ]; then put "$served" "$SHARE/autounattend.xml"; else rm -f "$SHARE/autounattend.xml"; fi
+chmod -R a+rX "$SHARE" "$TFTP"
+
+# ---------------------------------------------------------------- WinPE (boot.wim)
+[ -s "$SMB_PASS_FILE" ] || fail "no share password at $SMB_PASS_FILE"
+pass=$(cat "$SMB_PASS_FILE")
+# Schneegans' pe.cmd adds the drivers in X:\$WinPEDriver$ to the new Windows. Windows Setup
+# imports that folder itself as well, which fails for drivers already loaded (and is not needed:
+# it carries drivers loaded in WinPE into the new Windows), so for Setup they go elsewhere.
+if [ "$runner" = pe ]; then pe_drv='X:\$WinPEDriver$' pe_drv_wim='/$WinPEDriver$'
+else pe_drv='X:\pxe\drivers' pe_drv_wim='/pxe/drivers'; fi
+pe="$WORK/pe"; rm -rf "$pe"; mkdir -p "$pe/pxe"
+img=$(cd "$SHARE/sources" && ls | grep -iE '^install\.(wim|esd|swm)$' | head -n1)
+{
+  echo '@echo off'
+  echo 'title Windows network install'
+  echo 'echo.'
+  echo "echo  Windows network install from \\\\$SERVER_IP\\install"
+  echo 'echo.'
+  echo "if exist $pe_drv ("
+  echo '  echo *** Loading drivers ***'
+  echo "  for /R $pe_drv %%f in (*.inf) do drvload.exe \"%%f\" >nul 2>&1"
+  echo ')'
+  echo 'echo *** Starting networking ***'
+  echo 'wpeinit'
+  echo 'wpeutil WaitForNetwork >nul 2>&1'
+  echo 'set n=0'
+  echo ':map'
+  echo "net use Z: \\\\$SERVER_IP\\install /user:pxe $pass >nul 2>&1 && goto mapped"
+  echo 'set /a n+=1'
+  echo 'if %n% GEQ 40 goto nomap'
+  echo 'ping -n 4 127.0.0.1 >nul'
+  echo 'goto map'
+  echo ':nomap'
+  echo 'echo.'
+  echo "echo Could not reach the install share \\\\$SERVER_IP\\install."
+  echo 'echo If no address is listed below, WinPE has no driver for this network adapter:'
+  echo 'echo add one under injection\custom\$WinPEDriver$ on the server.'
+  echo 'ipconfig'
+  echo 'goto :eof'
+  echo ':mapped'
+  echo 'echo *** Install share connected as Z: ***'
+  case "$runner" in
+    pe)
+      echo 'wpeinit -unattend:X:\pxe\unattend.xml'
+      echo 'echo.'
+      echo 'echo The answer file finished without restarting the computer; see the messages above.' ;;
+    setup)
+      # A network-booted WinPE makes Setup look for a WDS server; the boot packet it reads it from
+      # is not needed once the share is connected.
+      echo 'reg delete HKLM\SYSTEM\CurrentControlSet\Control\PXE /f >nul 2>&1'
+      echo "X:\\sources\\setup.exe /unattend:X:\\pxe\\unattend.xml /installfrom:Z:\\sources\\$img" ;;
+    none)
+      echo 'reg delete HKLM\SYSTEM\CurrentControlSet\Control\PXE /f >nul 2>&1'
+      echo "X:\\sources\\setup.exe /installfrom:Z:\\sources\\$img" ;;
+  esac
+} | sed 's/$/\r/' > "$pe/pxe/start.cmd"
+[ -f "$served" ] && cp "$served" "$pe/pxe/unattend.xml"
+printf '[LaunchApps]\r\n%%SYSTEMROOT%%\\System32\\cmd.exe, /k %%SYSTEMDRIVE%%\\pxe\\start.cmd\r\n' > "$pe/winpeshl.ini"
+want_fp=$( { echo "$iso_stamp"; cat "$pe/pxe/"* "$pe/winpeshl.ini"; [ -d "$drivers" ] && (cd "$drivers" && find . -type f -printf '%p %s %T@\n' | sort); } | fp )
+if [ "$(cat "$TFTP/sources/.boot.wim.fp" 2>/dev/null)" != "$want_fp" ] || [ ! -f "$TFTP/sources/boot.wim" ]; then
+  mkdir -p "$TFTP/sources"
+  cp "$BASE/winpe.wim" "$TFTP/sources/boot.wim.new"
+  {
+    echo "add '$pe/pxe' /pxe"
+    echo "add '$pe/winpeshl.ini' /Windows/System32/winpeshl.ini"
+    [ -d "$drivers" ] && echo "add '$drivers' $pe_drv_wim"
+  } > "$WORK/wimupdate.txt"
+  wimupdate "$TFTP/sources/boot.wim.new" 1 < "$WORK/wimupdate.txt" >/dev/null \
+    || { rm -f "$TFTP/sources/boot.wim.new"; fail "could not build WinPE"; }
+  chmod 0644 "$TFTP/sources/boot.wim.new"
+  mv -f "$TFTP/sources/boot.wim.new" "$TFTP/sources/boot.wim"
+  echo "$want_fp" > "$TFTP/sources/.boot.wim.fp"
+  log "WinPE built ($(( $(stat -c %s "$TFTP/sources/boot.wim") / 1048576 )) MB; answer file: $runner$([ -d "$drivers" ] && echo ", with drivers"))"
+fi
+rm -rf "$pe"
+
+# ---------------------------------------------------------------- service configuration
+macs=()
+for m in ${FALLBACK_BOOT_MACS//,/ }; do
+  m=$(tr 'A-F-' 'a-f:' <<<"$m")
+  [[ "$m" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] && macs+=("$m") || log "FALLBACK_BOOT_MACS: '$m' is not a MAC address; ignoring it"
+done
+# TFTP only: proxy DHCP is winpxe-proxydhcp, which reads FALLBACK_BOOT_MACS and $FALLBACK_DIR
+# itself (so dnsmasq needs no network-administration rights).
+{
+  echo "# Generated by winpxe-stage; changes are overwritten."
+  echo "port=0"
+  echo "interface=$IFACE"
+  echo "bind-dynamic"
+  echo "enable-tftp"
+  echo "tftp-root=$TFTP"
+  echo "tftp-lowercase"
+} > "$SERVE/dnsmasq.conf.new"
+mv -f "$SERVE/dnsmasq.conf.new" "$SERVE/dnsmasq.conf"
+echo "$SERVER_IP $TFTP" > "$SERVE/proxydhcp.args"
+{
+  echo "# Generated by winpxe-stage; changes are overwritten."
+  echo "[global]"
+  echo "  server role = standalone server"
+  echo "  map to guest = never"
+  echo "  server min protocol = SMB2_10"
+  echo "  disable netbios = yes"
+  echo "  smb ports = 445"
+  echo "  interfaces = $SERVER_IP"
+  echo "  bind interfaces only = yes"
+  echo "  load printers = no"
+  echo "  printing = bsd"
+  echo "  printcap name = /dev/null"
+  echo "  disable spoolss = yes"
+  echo "  log level = 0"
+  echo "[install]"
+  echo "  path = $SHARE"
+  echo "  read only = yes"
+  echo "  browseable = no"
+  echo "  valid users = pxe"
+  echo "  veto files = /sources.new/sources.old/"
+} > "$SERVE/smb.conf.new"
+mv -f "$SERVE/smb.conf.new" "$SERVE/smb.conf"
+echo "$want $([ -n "$other" ] && echo "$other")" > "$SERVE/.eras"
+log "serving $(basename "$iso") on $SERVER_IP: $mode mode, $want boot manager$([ -n "$other" ] && echo " ($other for the fallback list)")"
+exit 0

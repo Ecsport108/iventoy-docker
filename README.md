@@ -7,6 +7,8 @@ It's built and tested for **Unraid**. It should run on any Linux Docker host, bu
 
 > I built this for my own use and I'm sharing it publicly in case it's useful to you. I'll maintain and support it as much as I reasonably can, but it comes with no guarantees — **use at your own discretion.**
 
+> **Only installing Windows?** [winpxe](winpxe/README.md), in this repository, does network installs of Windows without iVentoy: Microsoft's own signed boot files with Secure Boot on, no key enrollment on devices, no license restrictions, and the same optional builders.
+
 ## Why this image
 
 | | This image | Typical iVentoy images |
@@ -366,5 +368,6 @@ docker build -f iventoy/Dockerfile -t iventoy .
 |---|---|
 | `iventoy/` | The iVentoy image: its Dockerfile, the start-up script (`iventoy-entrypoint`), the web-API settings (`iventoy-config`) and the `/sys` preload library. |
 | `shared/` | Everything that doesn't depend on iVentoy, so another image can reuse it: the Windows ISO, injection-archive and enrollment-package builders, `answerfile-build` (the served answer-file copy), and `software/` (the first-logon software stage). |
-| `unraid/` | The Unraid template. Its URL is fixed, because installed templates update from it. |
+| `winpxe/` | The winpxe image (network installs of Windows without iVentoy): its Dockerfile, start-up script, the serving setup (`winpxe-stage`) and the network-boot log reader (`winpxe-watch`). Build with `docker build -f winpxe/Dockerfile -t winpxe .` |
+| `unraid/` | The Unraid templates (`iventoy.xml`, `winpxe.xml`). Their URLs are fixed, because installed templates update from them. |
 | `test/` | Checks that CI runs against the shared scripts. `bash test/answerfile/run.sh` checks `answerfile-build` locally (needs `xmlstarlet`). |

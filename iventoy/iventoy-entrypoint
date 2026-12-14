@@ -390,7 +390,9 @@ build_autounattend_once() {
   [ -n "${AUTOUNATTEND_URL:-}" ] || return 0
   (
     flock -n 200 || exit 0
-    url="${AUTOUNATTEND_URL//&amp;/&}"
+    # Unraid templates can hold the link XML-escaped more than once. (The "\&" matters: in
+    # bash 5.2 a bare & in the replacement stands for the matched text.)
+    url="$AUTOUNATTEND_URL"; for _ in 1 2 3; do url="${url//&amp;/\&}"; done
     out="$AUTOINSTALL_DIR/autounattend.xml"; stamp="$CONFIG/.autounattend-url"
     cur=$(printf '%s' "$url" | sha256sum | cut -d' ' -f1)
     au="${AUTOUNATTEND_AUTO_UPDATE:-true}"
@@ -401,7 +403,7 @@ build_autounattend_once() {
       log "WARNING: AUTOUNATTEND_URL is not a schneegans.de unattend-generator link with settings; ignoring it"; exit 0
     fi
     tmp="$out.part"
-    if ! curl -fsS --max-time 60 -o "$tmp" "https://schneegans.de/windows/unattend-generator/download/?${url#*\?}" 2>/dev/null; then
+    if ! curl -fsSL --proto =https --max-redirs 3 --max-time 60 -o "$tmp" "https://schneegans.de/windows/unattend-generator/download/?${url#*\?}" 2>/dev/null; then
       rm -f "$tmp"; log "WARNING: answer file: the generator could not be reached; keeping the current file"; exit 0
     fi
     if [ "$(xmlstarlet sel -t -v 'local-name(/*)' "$tmp" 2>/dev/null)" != "unattend" ]; then

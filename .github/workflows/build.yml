@@ -1,8 +1,8 @@
 name: build
 
-# The image is a thin orchestrator: it contains no iVentoy and no Windows media,
-# and resolves/verifies the newest iVentoy at runtime. So CI just builds and
-# publishes the wrapper image.
+# The images are thin orchestrators: they contain no iVentoy and no Windows media
+# (iVentoy is resolved and verified at runtime; winpxe reads a Windows ISO you
+# supply). So CI just builds and publishes the two images.
 #   on push      -> Dockerfile / script changes
 #   weekly       -> pick up base-image security patches
 #   monthly      -> builder canary (dry-run of the Windows ISO / Intel driver resolve)
@@ -37,6 +37,10 @@ jobs:
             --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
             --label org.opencontainers.image.revision=${{ github.sha }} \
             -f iventoy/Dockerfile -t iventoy:ci .
+          docker build --pull \
+            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
+            --label org.opencontainers.image.revision=${{ github.sha }} \
+            -f winpxe/Dockerfile -t winpxe:ci .
 
       - name: Publish
         run: |
@@ -44,6 +48,9 @@ jobs:
           echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           img="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/iventoy"
           docker tag iventoy:ci "$img:latest"
+          docker push "$img:latest"
+          img="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/winpxe"
+          docker tag winpxe:ci "$img:latest"
           docker push "$img:latest"
 
       # GitHub disables scheduled workflows in public repos after 60 days without
@@ -116,9 +123,10 @@ jobs:
           grep -q "driver page 849936 -> bucket" "$RUNNER_TEMP/inj.log" \
             || { echo "::error::Intel driver page 849936 did not resolve to a download bucket (Intel changed their CDN?)"; exit 1; }
 
-  # Shared scripts: syntax of every shell script, and the served answer-file copy
-  # (pe.cmd guard, firmware-installer block, first-logon command) against a synthetic
-  # Schneegans-like answer file. Monitoring only -- it does not gate the image.
+  # Shared scripts: syntax of every shell script, the served answer-file copy (pe.cmd
+  # guard, firmware-installer block, first-logon command) against a synthetic
+  # Schneegans-like answer file, and winpxe's proxy DHCP exchange between two network
+  # namespaces. Monitoring only -- it does not gate the image.
   shared-scripts:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
@@ -129,7 +137,8 @@ jobs:
         run: |
           set -euo pipefail
           for f in shared/winiso-build shared/winject-build shared/ppkg-build shared/answerfile-build \
-                   shared/software/iventoy-software-args iventoy/iventoy-entrypoint iventoy/iventoy-config; do
+                   shared/software/iventoy-software-args iventoy/iventoy-entrypoint iventoy/iventoy-config \
+                   winpxe/winpxe-entrypoint winpxe/winpxe-stage winpxe/winpxe-watch; do
             bash -n "$f" && echo "ok  $f"
           done
 
@@ -137,6 +146,11 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends xmlstarlet
           bash test/answerfile/run.sh
+
+      - name: Proxy DHCP responder (winpxe)
+        run: |
+          perl -c winpxe/winpxe-proxydhcp
+          sudo bash test/proxydhcp/run.sh
 
   # Enrollment-package builder: build a .ppkg on Linux from the template with a dummy
   # token, then have Windows itself parse it. Catches template/format regressions

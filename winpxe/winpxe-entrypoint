@@ -1,0 +1,354 @@
+#!/usr/bin/env bash
+# winpxe entrypoint -- network installs of Windows with Secure Boot on, served with
+# Microsoft's own signed boot files (no shim, no key enrollment on the device).
+#
+# It keeps a stock Windows ISO (optional builder), your answer file, drivers, enrollment
+# package and first-logon software ready, and serves them:
+#   * proxy DHCP (winpxe-proxydhcp) + TFTP (dnsmasq): the device's firmware loads Microsoft's boot manager,
+#     which loads WinPE (the ISO's Windows Setup PE plus a small start script)
+#   * an SMB share: WinPE maps it as Z: and installs from it
+# The network's own DHCP server keeps handing out addresses; nothing about it changes.
+#
+# Environment (see the README for each):
+#   SERVER_IP             ""        -> the container's own address (set to pick one)
+#   AUTO_INSTALL          menu      -> menu: the device shows "Install Windows" and waits
+#                                      for Enter. auto: it installs straight away (wipes
+#                                      the disk; use on a build-only network)
+#   BOOT_MANAGER          2023      -> 2023: the boot manager signed for Microsoft's 2023
+#                                      Secure Boot certificates; 2011: the older one
+#   FALLBACK_BOOT_MACS    ""        -> devices (MAC addresses) that get the other one
+#   AUTO_FALLBACK         false     -> true: a device whose Secure Boot refuses the boot
+#                                      manager gets the other one from its next network
+#                                      boot (FALLBACK_EXPIRY_DAYS later it is tried again)
+#   FALLBACK_EXPIRY_DAYS  30
+#   AUTO_UPDATE_SCHEDULE  ""        -> HHMM: also re-check everything daily at that time
+#   AUTOUNATTEND_URL, AUTOUNATTEND_AUTO_UPDATE, WINDOWS_ISO, WINDOWS_ISO_AUTO_UPDATE,
+#   WINDOWS_ISO_LANG, WINDOWS_ISO_EDITION, RST_DRIVERS, RST_DRIVERS_AUTO_UPDATE,
+#   PROVISIONING_PACKAGE, WINDOWS_UPDATE_DRIVERS, OEM_DRIVERS, CHIP_DRIVERS,
+#   BLOCK_FIRMWARE_INSTALLERS, RUNTIMES  -> as in the iVentoy image
+#
+# Volumes: /config (settings, answer file, software, served files), /iso (Windows ISO).
+
+CONFIG=/config
+ISO_DIR=/iso
+INJECT_OUT="$CONFIG/injection"
+INJECT_SRC="$CONFIG/injection/custom"
+PROV_DIR="$CONFIG/provisioning"          # sign-in + package state (secrets, mode 700)
+PROV_OUT="$PROV_DIR/inject"              # generated content ($OEM$\...\enroll.ppkg)
+AUTOINSTALL_DIR="$CONFIG/autoinstall"    # your answer file (autounattend.xml)
+STAGE_SRC="$CONFIG/software-inject"      # generated content (first-logon software stage)
+STAGE_SCRIPT=/usr/local/share/iventoy-docker/iventoy-software.ps1
+STAGE_TOOLS=/usr/local/share/iventoy-docker/iventoy-software.json   # vendor tools + runtimes
+SOFTWARE_DIR="$CONFIG/software"          # your software: software.txt + dropped installers
+SERVE="$CONFIG/serve"
+FALLBACK_DIR="$CONFIG/boot-fallback"
+SMB_PASS_FILE="$CONFIG/.smb-password"
+
+log() { echo "[winpxe] $*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+
+probe="$CONFIG/.write-test.$$"
+(: > "$probe") 2>/dev/null || die "$CONFIG is not writable"
+rm -f "$probe"
+rm -f /run/winpxe-staged   # set again by the first staging pass of this start
+mkdir -p "$ISO_DIR" "$INJECT_SRC" "$AUTOINSTALL_DIR" "$SOFTWARE_DIR" "$SERVE" "$FALLBACK_DIR"
+# A starting software.txt: every line commented out, so it installs nothing until edited.
+[ -e "$SOFTWARE_DIR/software.txt" ] || cat > "$SOFTWARE_DIR/software.txt" <<'EOF'
+# Your software, installed for all users at the first logon of every build (after drivers
+# and runtimes, before enrollment). One entry per line; lines starting with # are ignored.
+# Delete the # in front of an example to use it.
+#
+# winget package (the current version every build; find IDs with "winget search <name>").
+# Optional "| <switches>" replaces the installer's own silent switches:
+#winget:7zip.7zip
+#winget:Mozilla.Firefox
+#winget:Adobe.Acrobat.Reader.64-bit
+#
+# Microsoft Store app, by product ID (the code at the end of its apps.microsoft.com link;
+# this one is Microsoft To Do):
+#store:9NBLGGH5R558
+#
+# Download link. Prefer a link that always serves the latest version. The file must carry a
+# valid digital signature. MSI installs silently by itself; for an EXE the silent switches are
+# detected (Inno Setup, NSIS, WiX, InstallShield, Advanced Installer) or given after "|":
+#https://example.com/download/latest/agent.msi
+#https://example.com/download/latest/setup.exe | /S
+#
+# Installer files: any .msi, .exe, .msix or .appx placed in this folder installs too, after
+# the lines above, in name order (prefix names with 01-, 02- to set the order). A .mst with
+# the same name as an .msi is applied to it. Name a file here to set its order or switches:
+#LineOfBusinessApp.msi | PROPERTY=value
+#VendorTool.exe | /quiet /norestart
+#
+# Large files are fine: the folder is served from the install share during the install.
+EOF
+
+# The install share's password (in WinPE, so any device that network-boots can read the
+# share: it holds Microsoft media, your answer file and the enrollment package, just as
+# the iVentoy image's injection archive did).
+if [ ! -s "$SMB_PASS_FILE" ]; then
+  ( umask 077; head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24 > "$SMB_PASS_FILE" )
+fi
+
+# ---------------------------------------------------------------- builders
+# Each builder holds a non-blocking lock, so a pass that fires while a previous
+# one is still running (a long build overrunning into the next trigger, or an
+# early schedule time just after boot) simply skips instead of colliding on the
+# shared work/output dirs. (vars inside the ( ) subshell don't leak, so no local.)
+build_iso_once() {
+  local on="${WINDOWS_ISO:-false}"; [ "${on,,}" = "true" ] || return 0
+  (
+    flock -n 200 || { log "ISO build already in progress; skipping this pass"; exit 0; }
+    au="${WINDOWS_ISO_AUTO_UPDATE:-true}"
+    args=( --target latest --out "$ISO_DIR" --work "$CONFIG/winiso-work" --out-name Windows11 --delete-old )
+    [ -n "${WINDOWS_ISO_LANG:-}" ] && args+=( --lang "$WINDOWS_ISO_LANG" )
+    args+=( --edition "${WINDOWS_ISO_EDITION:-Pro}" )
+    # Frozen: keep the ISO first built (don't chase newer Windows builds); a changed
+    # WINDOWS_ISO_EDITION still rebuilds.
+    [ "${au,,}" != "true" ] && args+=( --keep-build )
+    log "ISO builder: winiso-build ${args[*]}"
+    /usr/local/bin/winiso-build "${args[@]}" 2>&1 | sed -u 's/^/[winiso] /' \
+      || log "WARNING: Windows ISO build failed; leaving any existing ISO in place"
+  ) 200>"$CONFIG/.winiso-build.lock"
+}
+
+prov_on() { local p="${PROVISIONING_PACKAGE:-false}"; [ "${p,,}" = "true" ]; }
+
+build_ppkg_once() {
+  prov_on || return 0
+  (
+    flock -n 200 || { log "provisioning package step already in progress; skipping this pass"; exit 0; }
+    /usr/local/bin/ppkg-build sync --state "$PROV_DIR" --out-dir "$PROV_OUT" 2>&1 | sed -u 's/^/[ppkg] /'
+    exit "${PIPESTATUS[0]}"
+  ) 200>"$CONFIG/.ppkg-build.lock"
+  case $? in
+    0|2) ;;   # 2 = waiting for the one-time sign-in (retried until done)
+    *) log "WARNING: provisioning package step failed; leaving any existing package in place";;
+  esac
+}
+
+# First-logon software stage (drivers, runtimes, your software): iventoy-software.ps1 and
+# its catalog are served in $OEM$ (-> C:\Windows\Setup\Scripts), your software folder goes
+# to C:\Windows\Setup\Software, and winpxe-stage adds the script's call to the served
+# answer file's FirstLogon commands. Only with an answer file that has FirstLogon commands.
+stage_on() {
+  [ -n "$(iventoy-software-args)" ] || return 1
+  grep -lsq '<FirstLogonCommands>' "$AUTOINSTALL_DIR"/* 2>/dev/null
+}
+listing(){ ( cd "$1" 2>/dev/null && find . -type f -printf '%p %s %T@\n' | sort ); }
+stage_software() {
+  local dir="$STAGE_SRC/\$OEM\$/\$\$/Setup/Scripts" sw="$STAGE_SRC/\$OEM\$/\$\$/Setup/Software" f
+  if stage_on; then
+    mkdir -p "$dir"
+    # The script and its catalog, copied only on a real change.
+    for f in "$STAGE_SCRIPT" "$STAGE_TOOLS"; do
+      cmp -s "$f" "$dir/$(basename "$f")" || cp -f "$f" "$dir/"
+    done
+    # Your software folder: linked, and synced from there to the install share by winpxe-stage.
+    if [[ "$(iventoy-software-args)" == *" -Software"* ]]; then
+      [ -L "$sw" ] || { rm -rf "$sw"; ln -s "$SOFTWARE_DIR" "$sw"; }
+      local now; now=$(listing "$SOFTWARE_DIR" | sha256sum | cut -c1-16)
+      if [ "$now" != "$(cat "$CONFIG/.software-listing" 2>/dev/null)" ]; then
+        echo "$now" > "$CONFIG/.software-listing"
+        log "software folder: $(du -smL "$SOFTWARE_DIR" | cut -f1) MB, served from the install share"
+      fi
+    else
+      rm -rf "$sw"
+    fi
+  else
+    rm -rf "$STAGE_SRC"
+  fi
+}
+
+
+# Drivers for WinPE ($WinPEDriver$: Intel RST/VMD, your extra drivers) and your custom
+# content, packed by winject-build like the iVentoy image does; winpxe-stage splits it
+# between WinPE and the install share. (The software stage goes to the share directly.)
+build_inject_once() {
+  local drv="${RST_DRIVERS:-false}"; drv="${drv,,}"
+  local custom=no prov=no
+  [ -d "$INJECT_SRC" ] && [ -n "$(ls -A "$INJECT_SRC" 2>/dev/null)" ] && custom=yes
+  prov_on && [ -n "$(find "$PROV_OUT" -type f 2>/dev/null | head -n1)" ] && prov=yes
+  if [ "$drv" != "true" ] && [ "$custom" != "yes" ] && [ "$prov" != "yes" ]; then
+    rm -f "$INJECT_OUT/injection.zip"; return 0
+  fi
+  (
+    flock -n 200 || { log "injection build already in progress; skipping this pass"; exit 0; }
+    au="${RST_DRIVERS_AUTO_UPDATE:-true}"
+    if [ "$drv" = "true" ] && [ "${au,,}" != "true" ] && [ -f "$INJECT_OUT/injection.zip" ]; then
+      log "RST driver auto-update off and injection.zip present; keeping it"; exit 0
+    fi
+    args=( --out "$INJECT_OUT" --out-name injection --work "$CONFIG/winject-work" )
+    [ "$drv" = "true" ] || args+=( --no-drivers )
+    [ "$custom" = "yes" ] && args+=( --src "$INJECT_SRC" )
+    [ "$prov" = "yes" ] && args+=( --src "$PROV_OUT" )
+    log "injection builder: winject-build ${args[*]}"
+    /usr/local/bin/winject-build "${args[@]}" 2>&1 | sed -u 's/^/[winject] /' \
+      || log "WARNING: injection build failed; leaving any existing archive in place"
+  ) 200>"$CONFIG/.winject-build.lock"
+}
+
+# Quick steps first: the enrollment package (which may show a sign-in code) and the
+# injection archive, then the long Windows ISO build.
+# Answer file from a Schneegans generator link. The link holds every setting (and the
+# local admin password), so it is never logged. The download is compared with the
+# current file and only replaces it when the generator's output actually differs, so an
+# unchanged result touches nothing downstream (no archive rebuild, no PXE restart).
+build_autounattend_once() {
+  [ -n "${AUTOUNATTEND_URL:-}" ] || return 0
+  (
+    flock -n 200 || exit 0
+    # Unraid templates can hold the link XML-escaped more than once. (The "\&" matters: in
+    # bash 5.2 a bare & in the replacement stands for the matched text.)
+    url="$AUTOUNATTEND_URL"; for _ in 1 2 3; do url="${url//&amp;/\&}"; done
+    out="$AUTOINSTALL_DIR/autounattend.xml"; stamp="$CONFIG/.autounattend-url"
+    cur=$(printf '%s' "$url" | sha256sum | cut -d' ' -f1)
+    au="${AUTOUNATTEND_AUTO_UPDATE:-true}"
+    if [ "${au,,}" != "true" ] && [ -f "$out" ] && [ "$(cat "$stamp" 2>/dev/null)" = "$cur" ]; then
+      log "answer file: auto-update off and the link is unchanged; keeping autounattend.xml"; exit 0
+    fi
+    if ! [[ "$url" =~ ^https://(www\.)?schneegans\.de/windows/unattend-generator/[^?]*\?.+ ]]; then
+      log "WARNING: AUTOUNATTEND_URL is not a schneegans.de unattend-generator link with settings; ignoring it"; exit 0
+    fi
+    tmp="$out.part"
+    if ! curl -fsSL --proto =https --max-redirs 3 --max-time 60 -o "$tmp" "https://schneegans.de/windows/unattend-generator/download/?${url#*\?}" 2>/dev/null; then
+      rm -f "$tmp"; log "WARNING: answer file: the generator could not be reached; keeping the current file"; exit 0
+    fi
+    if [ "$(xmlstarlet sel -t -v 'local-name(/*)' "$tmp" 2>/dev/null)" != "unattend" ]; then
+      rm -f "$tmp"; log "WARNING: answer file: the generator returned something other than an answer file; keeping the current file"; exit 0
+    fi
+    chmod 0600 "$tmp"
+    if [ -f "$out" ] && cmp -s "$tmp" "$out"; then
+      rm -f "$tmp"; log "answer file unchanged (generator output identical)"
+    else
+      [ -f "$out" ] && log "answer file updated from the generator link" || log "answer file generated from the generator link"
+      mv -f "$tmp" "$out"
+    fi
+    echo "$cur" > "$stamp"
+  ) 200>"$CONFIG/.autounattend.lock"
+}
+
+# Build what is served (WinPE, boot configuration, install share, service settings).
+stage_serve() {
+  ( flock 200; /usr/local/bin/winpxe-stage 2>&1 ) 200>"$CONFIG/.winpxe-stage.lock"
+  case $? in 0|3) ;; *) log "WARNING: could not update the served files; the previous ones stay in place";; esac
+  touch /run/winpxe-staged   # services start after the first pass, never on stale settings
+}
+iso_stamp() { find "$ISO_DIR" -maxdepth 1 -type f -iname '*.iso' -printf '%f %s %T@\n' 2>/dev/null | sort; }
+run_builders() {
+  build_autounattend_once; build_ppkg_once; build_inject_once; stage_software; stage_serve
+  local before; before=$(iso_stamp)
+  build_iso_once
+  [ "$(iso_stamp)" = "$before" ] || stage_serve
+  true
+}
+prov_waiting() { prov_on && [ ! -f "$PROV_DIR/credential.json" ]; }
+
+# ---------------------------------------------------------------- schedule
+parse_schedule() {  # echoes HHMM (4 digits) for a valid time, else nothing
+  local s="${1//:/}"
+  [ -n "$s" ] || return 0
+  if [[ "$s" =~ ^([01][0-9]|2[0-3])[0-5][0-9]$ ]]; then echo "$s"
+  else log "WARNING: AUTO_UPDATE_SCHEDULE='$1' is not HHMM (e.g. 0030); checking at container start only"; fi
+}
+next_occurrence() {  # echoes the epoch of the next HH:MM in local time
+  local hh="${1:0:2}" mm="${1:2:2}" t now
+  t=$(date -d "today $hh:$mm" +%s 2>/dev/null) || t=""
+  [ -n "$t" ] || { echo $(( $(date +%s) + 86400 )); return; }
+  now=$(date +%s)
+  [ "$t" -le "$now" ] && t=$(date -d "tomorrow $hh:$mm" +%s)
+  echo "$t"
+}
+
+# ---------------------------------------------------------------- services
+# Network boot (winpxe-proxydhcp for proxy DHCP, dnsmasq for TFTP) and smbd, started once
+# winpxe-stage has produced their settings, and restarted when those change.
+dns_sum=""; smb_sum=""; dns_retry=0; smb_retry=0
+sum_of() { sha256sum "$1" 2>/dev/null | cut -c1-32; }
+netboot_running() { pgrep -x dnsmasq >/dev/null && pgrep -f /usr/local/bin/winpxe-proxydhcp >/dev/null; }
+netboot_sum() { cat "$SERVE/dnsmasq.conf" "$SERVE/proxydhcp.args" 2>/dev/null | sha256sum | cut -c1-32; }
+smbd_running() { pgrep -x smbd >/dev/null; }
+start_netboot() {
+  pkill -x dnsmasq 2>/dev/null; pkill -f /usr/local/bin/winpxe-proxydhcp 2>/dev/null; sleep 1
+  dns_sum=$(netboot_sum)
+  local args; read -r -a args < "$SERVE/proxydhcp.args"
+  ( { /usr/local/bin/winpxe-proxydhcp "${args[@]}" &
+      dnsmasq --keep-in-foreground --log-facility=- --conf-file="$SERVE/dnsmasq.conf"; } 2>&1 \
+      | /usr/local/bin/winpxe-watch ) &
+  sleep 2
+  if netboot_running; then log "network boot (proxy DHCP + TFTP) running"
+  else log "WARNING: network boot did not start (see the line above); trying again in 5 minutes"; dns_retry=$(( $(date +%s) + 300 )); fi
+}
+start_smbd() {
+  pkill -x smbd 2>/dev/null; sleep 1
+  smb_sum=$(sum_of "$SERVE/smb.conf")
+  id pxe >/dev/null 2>&1 || useradd -M -s /usr/sbin/nologin pxe
+  local p; p=$(cat "$SMB_PASS_FILE")
+  printf '%s\n%s\n' "$p" "$p" | smbpasswd -c "$SERVE/smb.conf" -s -a pxe >/dev/null
+  ( smbd --foreground --no-process-group --debug-stdout --configfile="$SERVE/smb.conf" 2>&1 \
+      | grep --line-buffered -vE '^\s*$|Copyright|Profiling|started\.$' | sed -u 's/^/[smb] /' >&2 ) &
+  sleep 2
+  if smbd_running; then log "install share running"
+  else log "WARNING: smbd did not start (see the lines above); trying again in 5 minutes"; smb_retry=$(( $(date +%s) + 300 )); fi
+}
+services() {
+  [ -f "$SERVE/dnsmasq.conf" ] && [ -f "$SERVE/proxydhcp.args" ] && [ -f "$SERVE/smb.conf" ] && [ -f /run/winpxe-staged ] || return 0
+  local now; now=$(date +%s)
+  if [ "$(sum_of "$SERVE/smb.conf")" != "$smb_sum" ] || { ! smbd_running && [ "$now" -ge "$smb_retry" ]; }; then start_smbd; fi
+  if [ "$(netboot_sum)" != "$dns_sum" ] || { ! netboot_running && [ "$now" -ge "$dns_retry" ]; }; then start_netboot; fi
+}
+expire_fallback() {  # fallback entries the watcher added expire, so a device is retried later
+  local days="${FALLBACK_EXPIRY_DAYS:-30}"
+  [[ "$days" =~ ^[0-9]+$ ]] || days=30
+  if [ -n "$(find "$FALLBACK_DIR" -type f -mtime +"$days" 2>/dev/null | head -n1)" ]; then
+    find "$FALLBACK_DIR" -type f -mtime +"$days" -print -delete | sed 's#.*/#[winpxe] fallback entry expired: #' >&2
+  fi
+}
+
+# ---------------------------------------------------------------- main
+run_builders &
+builders_pid=$!
+prov_next=$(( $(date +%s) + 960 ))
+expire_next=0
+
+sched=$(parse_schedule "${AUTO_UPDATE_SCHEDULE:-}")
+next_epoch=""
+if [ -n "$sched" ]; then
+  next_epoch=$(next_occurrence "$sched")
+  log "Auto-update: at container start, and daily at ${sched:0:2}:${sched:2:2} local (next $(date -d "@$next_epoch" '+%Y-%m-%d %H:%M' 2>/dev/null))"
+else
+  log "Auto-update: at container start only (set AUTO_UPDATE_SCHEDULE=HHMM for a daily check too)"
+fi
+
+stop() {
+  log "Stopping"
+  [ -n "${builders_pid:-}" ] && kill -TERM "$builders_pid" 2>/dev/null || true
+  [ -n "${prov_pid:-}" ] && kill -TERM "$prov_pid" 2>/dev/null || true
+  pkill -TERM -f /usr/local/bin/winiso-build 2>/dev/null || true
+  pkill -TERM -f /usr/local/bin/winject-build 2>/dev/null || true
+  pkill -TERM -f /usr/local/bin/ppkg-build 2>/dev/null || true
+  pkill -TERM -x dnsmasq 2>/dev/null || true
+  pkill -TERM -f /usr/local/bin/winpxe-proxydhcp 2>/dev/null || true
+  pkill -TERM -x smbd 2>/dev/null || true
+  exit 0
+}
+trap stop TERM INT
+
+while true; do
+  services
+  now=$(date +%s)
+  if [ "$now" -ge "$expire_next" ]; then expire_fallback; expire_next=$(( now + 3600 )); fi
+  if [ -n "$next_epoch" ] && [ "$now" -ge "$next_epoch" ]; then
+    log "scheduled update check"
+    run_builders &
+    builders_pid=$!
+    next_epoch=$(next_occurrence "$sched")
+    log "next update check: $(date -d "@$next_epoch" '+%Y-%m-%d %H:%M' 2>/dev/null)"
+  elif prov_waiting && [ "$now" -ge "$prov_next" ] && ! kill -0 "${prov_pid:-0}" 2>/dev/null; then
+    { build_ppkg_once; build_inject_once; stage_serve; } &
+    prov_pid=$!
+    prov_next=$(( $(date +%s) + 960 ))
+  fi
+  sleep 15 &
+  wait $! 2>/dev/null || true
+done

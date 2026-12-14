@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# iventoy-software-args -- print the switches for iventoy-software.ps1 from the container's
+# settings (empty: the first-logon software stage is off). Shared by the entrypoint and
+# iventoy-config so both read the settings the same way.
+#
+#   WINDOWS_UPDATE_DRIVERS  true             -> -WindowsUpdate
+#   OEM_DRIVERS             business|true    -> -Oem business     all -> -Oem all
+#   CHIP_DRIVERS            true             -> -Chip
+#   RUNTIMES                supported        -> -Runtimes supported   all|true -> -Runtimes all
+#   /config/software        software.txt lines or installer files -> -Software
+set -u
+SOFTWARE_DIR="${SOFTWARE_DIR:-/config/software}"
+lc(){ local v="${1:-}"; v="${v,,}"; printf '%s' "${v//[[:space:]]/}"; }
+a=""
+[ "$(lc "${WINDOWS_UPDATE_DRIVERS:-false}")" = true ] && a+=" -WindowsUpdate"
+case "$(lc "${OEM_DRIVERS:-false}")" in
+  business|true) a+=" -Oem business" ;;
+  all)           a+=" -Oem all" ;;
+  false|"")      ;;
+  *)             echo "[iventoy-software-args] OEM_DRIVERS='${OEM_DRIVERS}' is not false, business or all; ignoring it" >&2 ;;
+esac
+[ "$(lc "${CHIP_DRIVERS:-false}")" = true ] && a+=" -Chip"
+case "$(lc "${RUNTIMES:-false}")" in
+  supported) a+=" -Runtimes supported" ;;
+  all|true)  a+=" -Runtimes all" ;;
+  false|"")  ;;
+  *)         echo "[iventoy-software-args] RUNTIMES='${RUNTIMES}' is not false, supported or all; ignoring it" >&2 ;;
+esac
+# Your software: a software.txt with at least one line that isn't blank or a comment, or
+# an installer dropped in the folder.
+if grep -qsvE '^[[:space:]]*(#|$)' "$SOFTWARE_DIR/software.txt" \
+   || [ -n "$(find "$SOFTWARE_DIR" -maxdepth 1 -type f \( -iname '*.msi' -o -iname '*.exe' -o -iname '*.msix' -o -iname '*.msixbundle' -o -iname '*.appx' -o -iname '*.appxbundle' \) 2>/dev/null | head -n1)" ]; then
+  a+=" -Software"
+fi
+# Testing: install these iventoy-software.json entries (comma-separated names) whatever the
+# hardware. Only with the stage otherwise on.
+if [ -n "$a" ] && [ -n "${DRIVERS_INCLUDE:-}" ]; then
+  inc="${DRIVERS_INCLUDE//\"/}"
+  a+=" -Include \"$inc\""
+fi
+printf '%s' "$a"

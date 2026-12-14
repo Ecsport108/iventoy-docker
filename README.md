@@ -222,9 +222,13 @@ If you build your `autounattend.xml` with Christoph Schneegans' [unattend genera
 
 At each check the container downloads the generator's output for your link (one request, about 66 KB) and compares it with the current file. **It only replaces the file when the output actually differs**, so an unchanged result triggers no archive rebuild and no PXE restart. If the site can't be reached or returns something that isn't an answer file, the current file stays. The generator is actively maintained and tracks new Windows releases, so regenerating picks up its fixes. The flip side: its changes reach your builds untested, the same as with the other auto-updates.
 
-### Drivers at first logon
+### Software at first logon
 
-A freshly installed Windows reaches the sign-in screen with only its inbox drivers. Audio, cameras (and so Windows Hello), graphics, and sometimes touchpad or newer Wi-Fi arrive later, once Windows Update or your management tools catch up. The driver stage closes that gap during the build. All settings are off by default, so a stock container changes nothing:
+A freshly installed Windows reaches the sign-in screen with only its inbox drivers and none of the runtimes or software your apps need. The first-logon software stage closes that gap during the build, in this order: **drivers**, then **runtimes**, then **your software**. Everything is installed for all users. All settings are off and the software list is empty by default, so a stock container changes nothing.
+
+#### Drivers
+
+Audio, cameras (and so Windows Hello), graphics, and sometimes touchpad or newer Wi-Fi otherwise arrive later, once Windows Update or your management tools catch up.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -256,14 +260,55 @@ A freshly installed Windows reaches the sign-in screen with only its inbox drive
 3. A **vendor page** read at build time for the current download link (AMD).
 4. A **fixed vendor link**, only as a last resort.
 
-Downloads outside winget and the Store are checked for a valid signature from the expected publisher before they run. The full list, with every package ID and match rule, is [`iventoy-drivers.json`](rootfs/usr/local/share/iventoy-docker/iventoy-drivers.json); pull requests for more vendors are welcome.
+Downloads outside winget and the Store are checked for a valid signature from the expected publisher before they run. The full list, with every package ID and match rule, is [`iventoy-software.json`](rootfs/usr/local/share/iventoy-docker/iventoy-software.json); pull requests for more vendors are welcome.
 
-**How it works:**
-- **Where it runs.** The container puts `iventoy-drivers.ps1` and the tool list in the injection archive (they land in `C:\Windows\Setup\Scripts`). It also inserts a call to the script as the **first** of the served answer file's FirstLogon commands. So it finishes before your own first-logon steps, such as enrollment and the final restart. This happens in the same served copy as the `pe.cmd` guard above; your file is never changed.
+#### Runtimes
+
+The foundation most software expects, so its installers don't stop to fetch prerequisites or fail without them.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RUNTIMES` | `false` | `supported`: runtimes their makers still support. `all` (or `true`): also the out-of-support ones older software may need |
+
+| | `supported` | added by `all` |
+|---|---|---|
+| Visual C++ | 2015 and later (x64, x86; ARM64 on ARM devices) | 2005, 2008, 2010, 2012, 2013 (x64, x86) |
+| .NET | every release Microsoft still supports (today 10 and 11): Desktop Runtime x64 and x86, ASP.NET Core Runtime | every retired release back to 3.1 |
+| .NET Framework | 3.5 (includes 2.0 and 3.0; 4.8.1 is built into Windows 11) | |
+| Java | Eclipse Temurin JRE for every LTS release Adoptium ships (today 8, 11, 17, 21, 25) | |
+| Other | Visual Studio Tools for Office runtime | DirectX 9 End-User Runtime (June 2010) |
+
+- **Never stale.** The .NET releases come from Microsoft's own release catalog and the Java releases from Adoptium's, both read at build time. So a new .NET or Java LTS is picked up, and a retired .NET moves from `supported` to `all`, without a container update.
+- **Sources.** winget first. The fallbacks are Microsoft's version-agnostic links (Visual C++), Microsoft's .NET catalog links (SHA-512 checked; also the only source for the x86 Desktop Runtime) and Adoptium's latest-installer link (Java). .NET Framework 3.5 is a Windows feature whose files come from Windows Update.
+- **Java on the PATH.** Each Temurin JRE installs side by side; the log shows which `java` the PATH finds.
+- **Out of support means unpatched.** `all` installs runtimes that get no more security fixes. Use it when your software needs them, and patch what you install either way (NinjaOne, Intune or similar). The JREs and .NET also need ongoing updates.
+
+#### Your software
+
+The appdata folder's `software/` subfolder (`/config/software`) is where you add anything this container doesn't cover. On first start the container creates `software.txt` there with commented examples. It installs nothing until you uncomment or add a line:
+
+```
+winget:7zip.7zip                               # winget package: the current version every build
+winget:Vendor.App | /S                         # ...with your own installer switches
+store:9NBLGGH5R558                             # Microsoft Store product ID
+https://example.com/download/latest/agent.msi  # download link (must carry a valid signature)
+https://example.com/download/latest/setup.exe | /S
+LineOfBusinessApp.msi | PROPERTY=value         # a file in this folder: sets its order and switches
+```
+
+- **Dropped installers.** Any `.msi`, `.exe`, `.msix` or `.appx` in the folder installs too, after the listed lines, in name order (prefix names with `01-`, `02-` to set it). A `.mst` with the same name as an `.msi` is applied to it.
+- **Silent switches.** MSI installs silently by itself. For an EXE, the switches are detected from the installer technology: WiX Burn, Inno Setup, NSIS, InstallShield and Advanced Installer. Give them after `|` for anything else; unrecognised EXEs are skipped with a note in the log. Squirrel installers install for one user only, so they're skipped.
+- **Safety.** Every installer gets 30 minutes. One that waits on a hidden prompt is stopped so the build carries on. Downloads must carry a valid digital signature. Files you drop in the folder install even if unsigned, with a warning in the log.
+- **Prefer winget and links over files.** They fetch the current version at build time, while a dropped file is frozen at whatever you put there. Dropped files also ride in the injection archive, which WinPE holds in memory, so keep them small. The container warns when the folder passes 1 GB.
+- **Ninite** isn't supported directly. The free version is licensed for home use only and waits for a click when it finishes. A Ninite Pro installer works as a dropped file with `| /silent .`, and nearly everything Ninite offers is also on winget.
+
+#### How the stage works
+
+- **Where it runs.** The container puts `iventoy-software.ps1`, its catalog and your software folder in the injection archive (they land in `C:\Windows\Setup\Scripts` and `C:\Windows\Setup\Software`). It also inserts a call to the script as the **first** of the served answer file's FirstLogon commands. So it finishes before your own first-logon steps, such as enrollment and the final restart. This happens in the same served copy as the `pe.cmd` guard above; your file is never changed.
 - **Requirements.** The web UI password, and an answer file with FirstLogon commands. Schneegans files have them, and with auto-logon they run unattended.
-- **Never fails a build, never restarts mid-way.** Every step logs and moves on. Updates that need a restart (BIOS, firmware) finish at the build's own final restart.
-- **Time.** Installing the OSD module takes about 3 minutes, and the Windows Update sweep about 5–20 (12 minutes for the whole stage in a test VM). Vendor tools add roughly 10–30 more, including BIOS.
-- **Always the latest.** Everything below is downloaded on the device at build time, so a change in any of them reaches your builds untested, as with the other auto-updates.
+- **Never fails a build, never restarts mid-way.** Every step logs and moves on. Updates that need a restart (BIOS, firmware) finish at the build's own final restart. Without internet only the installers in your software folder run.
+- **Time.** Installing the OSD module takes about 3 minutes, and the Windows Update sweep about 5–20. Vendor tools add roughly 10–30 more, including BIOS. `RUNTIMES=all` adds about 50 installs and, in testing, about 1 h 40 min (the DirectX web setup alone about 25 min, .NET Framework 3.5 about 15); `supported` is much shorter.
+- **Always the latest.** Everything is downloaded on the device at build time, so a change in any of it reaches your builds untested, as with the other auto-updates.
 
 **Built on other projects** (none of their code is in this image; credit for the work goes to them):
 - [OSD PowerShell module](https://github.com/OSDeploy/OSD) (the engine behind OSDCloud), David Segura / Recast Software and contributors, GPL-3.0: Windows Update drivers, Dell and HP support checks, HP Image Assistant, OEM driver packs.
@@ -271,9 +316,9 @@ Downloads outside winget and the Store are checked for a valid signature from th
 - [Get-MSStoreInstaller](https://www.powershellgallery.com/packages/Get-MSStoreInstaller), MIT: Microsoft Store download links.
 - [OEMScout](https://github.com/consigcody94/OEMScout), consigcody94, MIT: the approach for the vendor support checks. A young project worth watching for deeper integration later.
 
-**Tested so far** (in a VM, every setting on): the firmware install block, Windows Update, the unknown-make path, a winget install for all users (Intel Driver & Support Assistant) and a Store app provisioned for all users (Samsung Update). The Dell, HP and Lenovo paths, the other consumer and chip tools, and the vendor-page download (AMD) still need real hardware; this section will say so as each one is confirmed.
+**Tested so far** (in a VM, every setting on): the firmware install block, Windows Update, the unknown-make path, a winget install for all users (Intel Driver & Support Assistant) and a Store app provisioned for all users (Samsung Update), every runtime in `RUNTIMES=all` (Visual C++ 2005 to 2015+, .NET Framework 3.5, VSTO, DirectX, .NET 3.1 to 11 including 32-bit and ASP.NET Core, Java 8 to 25), and each kind of software-list entry (winget, Store, a signed MSI link, a dropped NSIS EXE). The Dell, HP and Lenovo paths, the other consumer and chip tools, and the vendor-page download (AMD) still need real hardware; this section will say so as each one is confirmed.
 
-Log: `C:\ProgramData\Build\Drivers.log` on the built device (Dell Command Update also writes `DellCommandUpdate.log` there). Progress also shows in the console window during the auto-logon.
+Log: `C:\ProgramData\Build\Software.log` on the built device (Dell Command Update also writes `DellCommandUpdate.log` there, and each MSI a `msi-<name>.log`). Progress also shows in the console window during the auto-logon.
 
 ### Block software installs from firmware
 
@@ -281,7 +326,7 @@ Many motherboards and some laptops carry a program in their firmware that Window
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `BLOCK_FIRMWARE_INSTALLERS` | `false` | `true`: Windows ignores the firmware's program, so only what you (or the driver stage) install arrives |
+| `BLOCK_FIRMWARE_INSTALLERS` | `false` | `true`: Windows ignores the firmware's program, so only what you (or the software stage) install arrives |
 
 - **How.** The served answer file's `pe.cmd` gets two more lines before its final reboot. They set Windows' own switch for this, `DisableWpbtExecution`, in the new installation's registry. It's written offline, so it's in place before Windows first boots.
 - **Requirements.** The web UI password, and an answer file that installs through `pe.cmd` (Schneegans generator).
@@ -297,6 +342,7 @@ Many motherboards and some laptops carry a program in their firmware that Window
 | `/config/cache` | The verified official iVentoy archive(s) |
 | `/config/injection` | Built injection archive (`injection.zip`); `custom/` holds your custom injection content |
 | `/config/autoinstall` | Auto-install scripts (e.g. `autounattend.xml`) the container binds to each Windows ISO when the web UI password is set |
+| `/config/software` | Your software: `software.txt` and installer files for the first-logon software stage |
 | `/config/provisioning` | Enrollment-package state: the stored sign-in (secret), `package.json` (current token's account and expiry), and the generated `enroll.ppkg` |
 | `/iso` | ISO files (read-only is fine, unless the Windows ISO builder is enabled) |
 

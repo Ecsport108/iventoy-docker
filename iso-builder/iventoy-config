@@ -88,10 +88,10 @@ fi
 # pass. Your file is never changed; the copy follows it.
 #
 # The same copy carries two optional additions:
-#   * the driver stage (WINDOWS_UPDATE_DRIVERS / OEM_DRIVERS / CHIP_DRIVERS): when the
-#     entrypoint has put iventoy-drivers.ps1 in the injection archive, a FirstLogon command
+#   * the first-logon software stage (drivers, runtimes, your software): when the
+#     entrypoint has put iventoy-software.ps1 in the injection archive, a FirstLogon command
 #     running it is inserted first (Order 1; the file's own commands move down by one), so
-#     drivers are in before the answer file's own first-logon steps (enrollment, restart).
+#     it is done before the answer file's own first-logon steps (enrollment, restart).
 #   * BLOCK_FIRMWARE_INSTALLERS: pe.cmd gets two more lines just before its final reboot,
 #     setting DisableWpbtExecution in the new installation's registry (offline, so it is in
 #     place before Windows first boots and the firmware's WPBT program would run). Inserted
@@ -103,8 +103,8 @@ PE_GUARD='<Path>cmd.exe /c "(for %d in (C D E F G H I J K L M N O P Q T U V X Y 
 PE_REBOOT='echo:wpeutil.exe reboot'        # the pe.cmd line the WPBT lines go before
 WPBT_PRINT='cmd.exe /c &gt;&gt;X:\pe.cmd (echo:call :print ^"Blocking software installs pushed by the firmware^")'
 WPBT_REG='cmd.exe /c &gt;&gt;X:\pe.cmd (echo:reg.exe LOAD HKLM\mount W:\Windows\System32\config\SYSTEM&amp;echo:reg.exe ADD ^"HKLM\mount\ControlSet001\Control\Session Manager^" /v DisableWpbtExecution /t REG_DWORD /d 1 /f&amp;echo:reg.exe UNLOAD HKLM\mount)'
-DRIVERS_STAGED="/config/drivers-inject/\$OEM\$/\$\$/Setup/Scripts/iventoy-drivers.ps1"
-drivers_args(){ iventoy-drivers-args 2>/dev/null; }   # the script's switches, from the settings
+DRIVERS_STAGED="/config/software-inject/\$OEM\$/\$\$/Setup/Scripts/iventoy-software.ps1"
+drivers_args(){ iventoy-software-args 2>/dev/null; }   # the script's switches, from the settings
 wpbt_on(){ local v="${BLOCK_FIRMWARE_INSTALLERS:-false}"; [ "${v,,}" = true ]; }
 served_path(){  # served_path FILE -> echoes the path to bind (a served copy, or FILE itself)
   local f="$1" out tmp stats pe=0 flc=0 wp=0 drv="" what=()
@@ -112,7 +112,7 @@ served_path(){  # served_path FILE -> echoes the path to bind (a served copy, or
   if [ -f "$DRIVERS_STAGED" ] && [ -n "$(drivers_args)" ] && grep -qF '<FirstLogonCommands>' "$f" 2>/dev/null; then
     flc=1
     local da; da=$(drivers_args | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')   # XML text
-    drv="<CommandLine>powershell.exe -WindowStyle \"Normal\" -ExecutionPolicy \"Bypass\" -NoProfile -File \"C:\\Windows\\Setup\\Scripts\\iventoy-drivers.ps1\"$da</CommandLine>"
+    drv="<CommandLine>powershell.exe -WindowStyle \"Normal\" -ExecutionPolicy \"Bypass\" -NoProfile -File \"C:\\Windows\\Setup\\Scripts\\iventoy-software.ps1\"$da</CommandLine>"
   fi
   if wpbt_on; then
     if grep -qF "$PE_REBOOT" "$f" 2>/dev/null; then wp=1
@@ -173,7 +173,7 @@ served_path(){  # served_path FILE -> echoes the path to bind (a served copy, or
   fi
   [ "$pe" = 1 ] && what+=("its pe.cmd call guarded against iVentoy's early wpeinit pass")
   [ "$wp" = 1 ] && what+=("firmware (WPBT) installers blocked")
-  [ "$flc" = 1 ] && what+=("the driver stage ($(drivers_args | sed 's/^ //')) added to its first logon")
+  [ "$flc" = 1 ] && what+=("the first-logon software stage ($(drivers_args | sed 's/^ //')) added to its first logon")
   # Rewrite only on a real change, so an unchanged copy keeps its timestamp (no PXE restart).
   if cmp -s "$tmp" "$out"; then rm -f "$tmp"
   else

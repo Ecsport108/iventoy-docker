@@ -220,7 +220,7 @@ launch_iventoy() {
   cd "$APP"
   export IVENTOY_API_ALL=1
   [ "${AUTO_START_PXE,,}" = "true" ] && export IVENTOY_AUTO_RUN=1
-  # Lets iVentoy start without CAP_SYS_ADMIN (see src/nosysmount.c)
+  # Lets iVentoy start without CAP_SYS_ADMIN (see nosysmount.c)
   export LD_PRELOAD=/usr/local/lib/nosysmount.so
   rm -f "$PIDFILE"
   ./lib/iventoy || die "iVentoy failed to start"

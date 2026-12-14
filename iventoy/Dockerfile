@@ -4,12 +4,14 @@
 # The image does NOT contain iVentoy. The entrypoint downloads the official
 # release archive at first start, verifies its SHA-256 and runs it unmodified
 # (iVentoy's EULA allows redistribution only of the original archive).
+#
+# Build from the repository root: docker build -f iventoy/Dockerfile -t iventoy .
 
 FROM ubuntu:24.04 AS shim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends gcc libc6-dev \
  && rm -rf /var/lib/apt/lists/*
-COPY src/nosysmount.c /src/nosysmount.c
+COPY iventoy/nosysmount.c /src/nosysmount.c
 RUN gcc -O2 -Wall -Werror -shared -fPIC -o /src/nosysmount.so /src/nosysmount.c -ldl
 
 FROM ubuntu:24.04
@@ -22,21 +24,24 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=shim /src/nosysmount.so /usr/local/lib/nosysmount.so
-COPY rootfs/ /
-# Optional Windows-ISO builder (beta): the reconstruction script plus the pinned
-# Microsoft Root CA 2011 it uses to verify the dynamic Windows Update catalog.
-COPY iso-builder/winiso-build /usr/local/bin/winiso-build
-COPY iso-builder/ms-root-2011.pem /usr/local/share/winiso/ms-root-2011.pem
-# Optional injection-archive builder (beta): auto-pulls the Intel VMD/RST driver and
-# merges your injection content into a WinPE injection .zip.
-COPY iso-builder/winject-build /usr/local/bin/winject-build
-# Optional enrollment-package builder (beta): keeps a current enroll.ppkg (bulk Entra
-# join) built from a byte-exact Windows Configuration Designer template.
-COPY iso-builder/ppkg-build /usr/local/bin/ppkg-build
-COPY iso-builder/ppkg-template/ /usr/local/share/ppkg-template/
-# Applies the container-managed iVentoy settings (bindings, menu/auto) via its web API.
-COPY iso-builder/iventoy-config /usr/local/bin/iventoy-config
-RUN chmod 0755 /usr/local/bin/iventoy-entrypoint /usr/local/bin/iventoy-software-args /usr/local/bin/winiso-build /usr/local/bin/winject-build /usr/local/bin/ppkg-build /usr/local/bin/iventoy-config
+# iVentoy-specific: start-up/supervision and iVentoy's web-API settings.
+COPY iventoy/iventoy-entrypoint iventoy/iventoy-config /usr/local/bin/
+# Shared with any other image in this repo (see shared/):
+# - Windows-ISO builder (beta), plus the pinned Microsoft Root CA 2011 it uses to verify
+#   the dynamic Windows Update catalog
+# - injection-archive builder (beta): Intel VMD/RST driver + your content -> WinPE .zip
+# - enrollment-package builder (beta): a current enroll.ppkg (bulk Entra join) from a
+#   byte-exact Windows Configuration Designer template
+# - the served answer-file copy (pe.cmd guard, firmware-installer block, first-logon step)
+# - the first-logon software stage (drivers, runtimes, your software)
+COPY shared/winiso-build shared/winject-build shared/ppkg-build shared/answerfile-build \
+     shared/software/iventoy-software-args /usr/local/bin/
+COPY shared/ms-root-2011.pem /usr/local/share/winiso/ms-root-2011.pem
+COPY shared/ppkg-template/ /usr/local/share/ppkg-template/
+COPY shared/software/iventoy-software.ps1 shared/software/iventoy-software.json /usr/local/share/iventoy-docker/
+RUN chmod 0755 /usr/local/bin/iventoy-entrypoint /usr/local/bin/iventoy-config \
+      /usr/local/bin/winiso-build /usr/local/bin/winject-build /usr/local/bin/ppkg-build \
+      /usr/local/bin/answerfile-build /usr/local/bin/iventoy-software-args
 
 ENV IVENTOY_VERSION="" \
     AUTO_START_PXE=true \

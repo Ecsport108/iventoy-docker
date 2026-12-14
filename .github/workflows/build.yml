@@ -36,7 +36,7 @@ jobs:
           docker build --pull \
             --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
             --label org.opencontainers.image.revision=${{ github.sha }} \
-            -t iventoy:ci .
+            -f iventoy/Dockerfile -t iventoy:ci .
 
       - name: Publish
         run: |
@@ -79,7 +79,7 @@ jobs:
         run: |
           set -euo pipefail
           pin=847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61
-          fp=$(openssl x509 -in iso-builder/ms-root-2011.pem -noout -fingerprint -sha256 \
+          fp=$(openssl x509 -in shared/ms-root-2011.pem -noout -fingerprint -sha256 \
                | sed -E 's/.*=//; s/://g' | tr 'A-F' 'a-f')
           echo "pin: $pin"; echo "got: $fp"
           [ "$fp" = "$pin" ] || { echo "::error::ms-root-2011.pem does not match the pinned fingerprint"; exit 1; }
@@ -87,9 +87,9 @@ jobs:
       - name: Dry-run the Windows 11 catalog resolve
         run: |
           set -euo pipefail
-          bash iso-builder/winiso-build \
+          bash shared/winiso-build \
             --target latest --out "$RUNNER_TEMP/out" --work "$RUNNER_TEMP/work" \
-            --ms-root iso-builder/ms-root-2011.pem --dry-run 2>&1 | tee "$RUNNER_TEMP/dry.log"
+            --ms-root shared/ms-root-2011.pem --dry-run 2>&1 | tee "$RUNNER_TEMP/dry.log"
           grep -q "endpoint verified via Microsoft Root CA 2011" "$RUNNER_TEMP/dry.log" \
             || { echo "::error::dynamic catalog not verified (fell back to the static fwlink?)"; exit 1; }
           grep -q "dry-run: would build" "$RUNNER_TEMP/dry.log" \
@@ -100,21 +100,43 @@ jobs:
       - name: Dry-run the Enterprise (business ESD) resolve and edition parsing
         run: |
           set -euo pipefail
-          bash iso-builder/winiso-build \
+          bash shared/winiso-build \
             --target latest --out "$RUNNER_TEMP/out" --work "$RUNNER_TEMP/work" \
-            --ms-root iso-builder/ms-root-2011.pem --edition Enterprise --dry-run 2>&1 | tee "$RUNNER_TEMP/ent.log"
+            --ms-root shared/ms-root-2011.pem --edition Enterprise --dry-run 2>&1 | tee "$RUNNER_TEMP/ent.log"
           grep -q "CLIENTBUSINESS_VOL" "$RUNNER_TEMP/ent.log" \
             || { echo "::error::Enterprise did not resolve to the business ESD"; exit 1; }
-          rc=0; bash iso-builder/winiso-build --target latest --out "$RUNNER_TEMP/out" --edition "Pro Ultimate" --dry-run || rc=$?
+          rc=0; bash shared/winiso-build --target latest --out "$RUNNER_TEMP/out" --edition "Pro Ultimate" --dry-run || rc=$?
           [ "$rc" -eq 2 ] || { echo "::error::an unknown edition was not rejected (rc=$rc)"; exit 1; }
 
       - name: Dry-run the Intel driver resolve
         run: |
           set -euo pipefail
-          bash iso-builder/winject-build \
+          bash shared/winject-build \
             --out "$RUNNER_TEMP/inj" --work "$RUNNER_TEMP/injwork" --dry-run 2>&1 | tee "$RUNNER_TEMP/inj.log"
           grep -q "driver page 849936 -> bucket" "$RUNNER_TEMP/inj.log" \
             || { echo "::error::Intel driver page 849936 did not resolve to a download bucket (Intel changed their CDN?)"; exit 1; }
+
+  # Shared scripts: syntax of every shell script, and the served answer-file copy
+  # (pe.cmd guard, firmware-installer block, first-logon command) against a synthetic
+  # Schneegans-like answer file. Monitoring only -- it does not gate the image.
+  shared-scripts:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Shell syntax
+        run: |
+          set -euo pipefail
+          for f in shared/winiso-build shared/winject-build shared/ppkg-build shared/answerfile-build \
+                   shared/software/iventoy-software-args iventoy/iventoy-entrypoint iventoy/iventoy-config; do
+            bash -n "$f" && echo "ok  $f"
+          done
+
+      - name: Answer-file copy
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends xmlstarlet
+          bash test/answerfile/run.sh
 
   # Enrollment-package builder: build a .ppkg on Linux from the template with a dummy
   # token, then have Windows itself parse it. Catches template/format regressions
@@ -134,7 +156,7 @@ jobs:
           d="$RUNNER_TEMP/ppkg"; mkdir -p "$d"
           printf 'DUMMY.BULK-TOKEN_for_ci.0123456789' > "$d/bprt"
           pid=0f0e0d0c-0b0a-4909-8807-060504030201
-          bash iso-builder/ppkg-build pack --template iso-builder/ppkg-template \
+          bash shared/ppkg-build pack --template shared/ppkg-template \
             --bprt-file "$d/bprt" --package-id "$pid" --out "$d/new/dir/enroll.ppkg"   # out dir must be created
           mv "$d/new/dir/enroll.ppkg" "$d/enroll.ppkg"
           wimlib-imagex info "$d/enroll.ppkg" --xml | tr -d '\000' | grep -q "<PACKAGEID>{$pid}</PACKAGEID>"
@@ -146,7 +168,7 @@ jobs:
           mkdir -p "$d/a" "$d/b/\$OEM\$/\$\$/Setup/Scripts"
           echo custom > "$d/a/autounattend.xml"
           cp "$d/enroll.ppkg" "$d/b/\$OEM\$/\$\$/Setup/Scripts/enroll.ppkg"
-          bash iso-builder/winject-build --out "$d/inj" --no-drivers --src "$d/a" --src "$d/b"
+          bash shared/winject-build --out "$d/inj" --no-drivers --src "$d/a" --src "$d/b"
           unzip -l "$d/inj/injection.zip" | grep -q 'Setup/Scripts/enroll.ppkg'
           unzip -l "$d/inj/injection.zip" | grep -q 'autounattend.xml'
 

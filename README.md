@@ -20,7 +20,7 @@ It's built and tested for **Unraid**. It should run on any Linux Docker host, bu
 ### How it avoids privileged mode
 
 At startup iVentoy mounts a private, writable copy of `/sys` to read the host's hardware UUID, and that's the only reason it needs `CAP_SYS_ADMIN`.
-A ~40-line preload library ([`src/nosysmount.c`](src/nosysmount.c)) answers that one `mkdir/mount/umount/rmdir` sequence by pointing iVentoy at the container's normal, **read-only** `/sys`.
+A ~40-line preload library ([`iventoy/nosysmount.c`](iventoy/nosysmount.c)) answers that one `mkdir/mount/umount/rmdir` sequence by pointing iVentoy at the container's normal, **read-only** `/sys`.
 Nothing else is changed: iVentoy's files are untouched and its hardware fingerprint is identical to a privileged run.
 No other capability is needed: DHCP, proxy DHCP, TFTP, HTTP, NBD, iSCSI, SMB and NFS all work without `NET_ADMIN` or `NET_RAW`.
 
@@ -260,7 +260,7 @@ Audio, cameras (and so Windows Hello), graphics, and sometimes touchpad or newer
 3. A **vendor page** read at build time for the current download link (AMD).
 4. A **fixed vendor link**, only as a last resort.
 
-Downloads outside winget and the Store are checked for a valid signature from the expected publisher before they run. The full list, with every package ID and match rule, is [`iventoy-software.json`](rootfs/usr/local/share/iventoy-docker/iventoy-software.json); pull requests for more vendors are welcome.
+Downloads outside winget and the Store are checked for a valid signature from the expected publisher before they run. The full list, with every package ID and match rule, is [`iventoy-software.json`](shared/software/iventoy-software.json); pull requests for more vendors are welcome.
 
 #### Runtimes
 
@@ -354,8 +354,17 @@ If `/config` isn't writable, the container stops with an error that says so.
 
 ## Building it yourself
 
-The image carries no iVentoy version, so there are no build args:
+The image carries no iVentoy version, so there are no build args. Build from the repository root:
 
 ```
-docker build -t iventoy .
+docker build -f iventoy/Dockerfile -t iventoy .
 ```
+
+### Repository layout
+
+| Folder | What's in it |
+|---|---|
+| `iventoy/` | The iVentoy image: its Dockerfile, the start-up script (`iventoy-entrypoint`), the web-API settings (`iventoy-config`) and the `/sys` preload library. |
+| `shared/` | Everything that doesn't depend on iVentoy, so another image can reuse it: the Windows ISO, injection-archive and enrollment-package builders, `answerfile-build` (the served answer-file copy), and `software/` (the first-logon software stage). |
+| `unraid/` | The Unraid template. Its URL is fixed, because installed templates update from it. |
+| `test/` | Checks that CI runs against the shared scripts. `bash test/answerfile/run.sh` checks `answerfile-build` locally (needs `xmlstarlet`). |

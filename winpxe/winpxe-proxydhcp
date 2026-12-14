@@ -10,6 +10,7 @@
 #              -> DHCPACK: the boot file name and this server's address for TFTP
 # Ordinary UDP sockets only: no raw sockets, no network configuration, so no NET_ADMIN or
 # NET_RAW (binding ports 67 and 4011 needs NET_BIND_SERVICE, or unprivileged low ports).
+# Started as root, it binds the two ports and then runs as nobody.
 #
 # Which boot manager a device gets: bootmgfw-fallback.efi when its MAC address is in
 # FALLBACK_BOOT_MACS or has a file in /config/boot-fallback/ (and that file exists in the TFTP
@@ -48,6 +49,12 @@ sub listen_udp {
 }
 my $s67   = listen_udp(67);
 my $s4011 = listen_udp(4011);
+# The ports are bound: run on as nobody (no root, no capabilities, no supplementary groups).
+if ($> == 0) {
+    $) = "65534 65534"; $( = 65534;
+    $< = $> = 65534;
+    die "winpxe-proxydhcp: could not drop root\n" if $> == 0 || $< == 0;
+}
 
 sub parse {  # BOOTP/DHCP packet -> hash, or undef
     my $p = shift;

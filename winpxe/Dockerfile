@@ -16,6 +16,11 @@ RUN apt-get update \
       wimtools cabextract xmlstarlet xorriso genisoimage openssl osslsigncode \
       p7zip-full zip unzip jq rsync libwin-hivex-perl libhivex-bin \
  && rm -rf /var/lib/apt/lists/*
+# Accounts: winpxe (99:100, Unraid's nobody:users) runs the builders and owns /config;
+# pxe is the install share's login (no shell, no home).
+RUN ! getent passwd 99 \
+ && useradd -u 99 -g 100 -M -d /config -s /usr/sbin/nologin winpxe \
+ && useradd -M -s /usr/sbin/nologin pxe
 
 COPY winpxe/winpxe-entrypoint winpxe/winpxe-stage winpxe/winpxe-watch winpxe/winpxe-proxydhcp /usr/local/bin/
 # Shared with the iVentoy image (see shared/): the Windows ISO, injection and enrollment

@@ -47,10 +47,18 @@ SMB_PASS_FILE="$CONFIG/.smb-password"
 log() { echo "[winpxe] $*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
+# Least privilege: everything that downloads, unpacks or writes /config runs as an
+# unprivileged user (Unraid's nobody:users, 99:100, so appdata files are owned the Unraid
+# way). Root only supervises and starts the network services, which drop root themselves.
+BUILDER_UID=99 BUILDER_GID=100
+RUN_DIR=/run/winpxe
+SELF=/usr/local/bin/winpxe-entrypoint
+as_builder() { setpriv --reuid="$BUILDER_UID" --regid="$BUILDER_GID" --clear-groups -- env HOME=/tmp "$@"; }
+
+prepare_config() {
 probe="$CONFIG/.write-test.$$"
-(: > "$probe") 2>/dev/null || die "$CONFIG is not writable"
+(: > "$probe") 2>/dev/null || die "$CONFIG is not writable by user $BUILDER_UID"
 rm -f "$probe"
-rm -f /run/winpxe-staged   # set again by the first staging pass of this start
 mkdir -p "$ISO_DIR" "$INJECT_SRC" "$AUTOINSTALL_DIR" "$SOFTWARE_DIR" "$SERVE" "$FALLBACK_DIR"
 # A starting software.txt: every line commented out, so it installs nothing until edited.
 [ -e "$SOFTWARE_DIR/software.txt" ] || cat > "$SOFTWARE_DIR/software.txt" <<'EOF'
@@ -89,6 +97,7 @@ EOF
 if [ ! -s "$SMB_PASS_FILE" ]; then
   ( umask 077; head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24 > "$SMB_PASS_FILE" )
 fi
+}
 
 # ---------------------------------------------------------------- builders
 # Each builder holds a non-blocking lock, so a pass that fires while a previous
@@ -232,7 +241,7 @@ build_autounattend_once() {
 stage_serve() {
   ( flock 200; /usr/local/bin/winpxe-stage 2>&1 ) 200>"$CONFIG/.winpxe-stage.lock"
   case $? in 0|3) ;; *) log "WARNING: could not update the served files; the previous ones stay in place";; esac
-  touch /run/winpxe-staged   # services start after the first pass, never on stale settings
+  touch "$RUN_DIR/staged"   # services start after the first pass, never on stale settings
 }
 iso_stamp() { find "$ISO_DIR" -maxdepth 1 -type f -iname '*.iso' -printf '%f %s %T@\n' 2>/dev/null | sort; }
 run_builders() {
@@ -274,7 +283,7 @@ start_netboot() {
   local args; read -r -a args < "$SERVE/proxydhcp.args"
   ( { /usr/local/bin/winpxe-proxydhcp "${args[@]}" &
       dnsmasq --keep-in-foreground --log-facility=- --conf-file="$SERVE/dnsmasq.conf"; } 2>&1 \
-      | /usr/local/bin/winpxe-watch ) &
+      | as_builder /usr/local/bin/winpxe-watch ) &
   sleep 2
   if netboot_running; then log "network boot (proxy DHCP + TFTP) running"
   else log "WARNING: network boot did not start (see the line above); trying again in 5 minutes"; dns_retry=$(( $(date +%s) + 300 )); fi
@@ -282,8 +291,9 @@ start_netboot() {
 start_smbd() {
   pkill -x smbd 2>/dev/null; sleep 1
   smb_sum=$(sum_of "$SERVE/smb.conf")
-  id pxe >/dev/null 2>&1 || useradd -M -s /usr/sbin/nologin pxe
-  local p; p=$(cat "$SMB_PASS_FILE")
+  # Samba state lives in memory (works with a read-only root filesystem and tmpfs mounts).
+  mkdir -p /var/lib/samba/private /var/cache/samba /var/log/samba /run/samba && chmod 0700 /var/lib/samba/private
+  local p; p=$(as_builder "$SELF" --smb-password)
   printf '%s\n%s\n' "$p" "$p" | smbpasswd -c "$SERVE/smb.conf" -s -a pxe >/dev/null
   ( smbd --foreground --no-process-group --debug-stdout --configfile="$SERVE/smb.conf" 2>&1 \
       | grep --line-buffered -vE '^\s*$|Copyright|Profiling|started\.$' | sed -u 's/^/[smb] /' >&2 ) &
@@ -292,7 +302,7 @@ start_smbd() {
   else log "WARNING: smbd did not start (see the lines above); trying again in 5 minutes"; smb_retry=$(( $(date +%s) + 300 )); fi
 }
 services() {
-  [ -f "$SERVE/dnsmasq.conf" ] && [ -f "$SERVE/proxydhcp.args" ] && [ -f "$SERVE/smb.conf" ] && [ -f /run/winpxe-staged ] || return 0
+  [ -f "$SERVE/dnsmasq.conf" ] && [ -f "$SERVE/proxydhcp.args" ] && [ -f "$SERVE/smb.conf" ] && [ -f "$RUN_DIR/staged" ] || return 0
   local now; now=$(date +%s)
   if [ "$(sum_of "$SERVE/smb.conf")" != "$smb_sum" ] || { ! smbd_running && [ "$now" -ge "$smb_retry" ]; }; then start_smbd; fi
   if [ "$(netboot_sum)" != "$dns_sum" ] || { ! netboot_running && [ "$now" -ge "$dns_retry" ]; }; then start_netboot; fi
@@ -305,8 +315,30 @@ expire_fallback() {  # fallback entries the watcher added expire, so a device is
   fi
 }
 
-# ---------------------------------------------------------------- main
-run_builders &
+# ---------------------------------------------------------------- unprivileged parts
+# The supervisor below starts this script again as the builder user for each of these.
+case "${1:-}" in
+  --builders)     prepare_config; run_builders; exit 0 ;;
+  --ppkg-retry)   build_ppkg_once; build_inject_once; stage_serve; exit 0 ;;
+  --expire)       expire_fallback; exit 0 ;;
+  --smb-password) cat "$SMB_PASS_FILE"; exit 0 ;;
+esac
+
+# ---------------------------------------------------------------- main (root)
+[ "$(id -u)" = 0 ] || die "start the container as root (the default): it runs its own parts unprivileged"
+mkdir -p "$RUN_DIR" && chown "$BUILDER_UID:$BUILDER_GID" "$RUN_DIR" || die "cannot set up $RUN_DIR"
+rm -f "$RUN_DIR/staged"   # set again by the first staging pass of this start
+# /config belongs to the builder user (this also takes over files an older version left
+# owned by root).
+[ "$(stat -c %u "$CONFIG")" = 0 ] && chmod 0755 "$CONFIG"
+find "$CONFIG" -xdev \! -user "$BUILDER_UID" -exec chown -h "$BUILDER_UID:$BUILDER_GID" {} + 2>/dev/null \
+  || log "WARNING: could not give every file in $CONFIG to user $BUILDER_UID"
+on="${WINDOWS_ISO:-false}"
+if [ "${on,,}" = true ] && ! as_builder test -w "$ISO_DIR"; then
+  log "WARNING: the ISO folder is not writable by user $BUILDER_UID (Unraid's nobody); the Windows ISO builder cannot save there"
+fi
+
+as_builder "$SELF" --builders &
 builders_pid=$!
 prov_next=$(( $(date +%s) + 960 ))
 expire_next=0
@@ -337,15 +369,15 @@ trap stop TERM INT
 while true; do
   services
   now=$(date +%s)
-  if [ "$now" -ge "$expire_next" ]; then expire_fallback; expire_next=$(( now + 3600 )); fi
+  if [ "$now" -ge "$expire_next" ]; then as_builder "$SELF" --expire; expire_next=$(( now + 3600 )); fi
   if [ -n "$next_epoch" ] && [ "$now" -ge "$next_epoch" ]; then
     log "scheduled update check"
-    run_builders &
+    as_builder "$SELF" --builders &
     builders_pid=$!
     next_epoch=$(next_occurrence "$sched")
     log "next update check: $(date -d "@$next_epoch" '+%Y-%m-%d %H:%M' 2>/dev/null)"
   elif prov_waiting && [ "$now" -ge "$prov_next" ] && ! kill -0 "${prov_pid:-0}" 2>/dev/null; then
-    { build_ppkg_once; build_inject_once; stage_serve; } &
+    as_builder "$SELF" --ppkg-retry &
     prov_pid=$!
     prov_next=$(( $(date +%s) + 960 ))
   fi

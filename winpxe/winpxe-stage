@@ -52,6 +52,17 @@ fi
 [[ "$SERVER_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "could not work out this server's IPv4 address; set SERVER_IP"
 IFACE=$(ip -4 -o addr show 2>/dev/null | awk -v ip="$SERVER_IP" '{a=$4; sub(/\/.*/, "", a); if (a == ip) {print $2; exit}}')
 [ -n "$IFACE" ] || fail "SERVER_IP $SERVER_IP is not an address of this container"
+# The install share answers this subnet only (the one proxy DHCP reaches).
+PREFIX=$(ip -4 -o addr show dev "$IFACE" 2>/dev/null | awk -v ip="$SERVER_IP" '{split($4, a, "/"); if (a[1] == ip) {print a[2]; exit}}')
+[[ "$PREFIX" =~ ^[0-9]+$ ]] && [ "$PREFIX" -le 32 ] || fail "could not work out the subnet of $SERVER_IP"
+net_of() {  # net_of IP PREFIX -> network address
+  local IFS=. o n=0 m; read -r -a o <<< "$1"
+  n=$(( (o[0] << 24) | (o[1] << 16) | (o[2] << 8) | o[3] ))
+  m=$(( $2 == 0 ? 0 : (0xFFFFFFFF << (32 - $2)) & 0xFFFFFFFF ))
+  n=$(( n & m ))
+  echo "$(( n >> 24 & 255 )).$(( n >> 16 & 255 )).$(( n >> 8 & 255 )).$(( n & 255 ))"
+}
+SUBNET="$(net_of "$SERVER_IP" "$PREFIX")/$PREFIX"
 
 # ---------------------------------------------------------------- the ISO
 iso=""
@@ -342,7 +353,11 @@ echo "$SERVER_IP $TFTP" > "$SERVE/proxydhcp.args"
   echo "[global]"
   echo "  server role = standalone server"
   echo "  map to guest = never"
-  echo "  server min protocol = SMB2_10"
+  echo "  server min protocol = SMB3_00"
+  echo "  server signing = mandatory"
+  echo "  restrict anonymous = 2"
+  echo "  hosts allow = 127.0.0.1 $SUBNET"
+  echo "  hosts deny = ALL"
   echo "  disable netbios = yes"
   echo "  smb ports = 445"
   echo "  interfaces = $SERVER_IP"

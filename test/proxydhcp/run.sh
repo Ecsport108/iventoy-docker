@@ -8,6 +8,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 responder="$here/../../winpxe/winpxe-proxydhcp"
 client="$here/client.pl"
 work=$(mktemp -d)
+chmod 0755 "$work"   # the responder reads it after dropping to nobody
 srv=pxtest-srv cli=pxtest-cli
 cleanup(){
   [ -n "${rpid:-}" ] && kill "$rpid" 2>/dev/null || true
@@ -33,6 +34,8 @@ rpid=$!
 sleep 1
 
 fail=0
+user=$(ps -o uid= -p "$rpid" 2>/dev/null | tr -d " ")
+[ "$user" = 65534 ] && echo "ok    the responder runs as nobody (65534) after binding" || { echo "FAIL  the responder runs as uid '$user', not 65534"; fail=1; }
 check(){  # check NAME EXPECTED ARGS...
   local name=$1 want=$2; shift 2
   local got; got=$(ip netns exec $cli perl "$client" "$@" 2>&1 || true)

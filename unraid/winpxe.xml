@@ -14,7 +14,7 @@
   <WebUI/>
   <TemplateURL>https://raw.githubusercontent.com/Ecsport108/iventoy-docker/main/unraid/winpxe.xml</TemplateURL>
   <Icon/>
-  <ExtraParams>--cap-drop=ALL --cap-add=NET_BIND_SERVICE --cap-add=SETUID --cap-add=SETGID --cap-add=CHOWN --cap-add=DAC_OVERRIDE --cap-add=FOWNER --cap-add=KILL --security-opt=no-new-privileges</ExtraParams>
+  <ExtraParams>--cap-drop=ALL --cap-add=NET_BIND_SERVICE --cap-add=SETUID --cap-add=SETGID --cap-add=CHOWN --cap-add=KILL --security-opt=no-new-privileges --read-only --tmpfs /run --tmpfs /tmp --tmpfs /var/lib/samba --tmpfs /var/cache/samba --tmpfs /var/log/samba</ExtraParams>
   <PostArgs/>
   <CPUset/>
   <Requires>Its own IP address on the network the devices boot on: set Network Type to Custom: br0 (or your build VLAN's interface) and give it a fixed IP. Not host networking: the container runs its own SMB server on port 445. AUTO mode wipes the disk of any device that network-boots, so use it only on an isolated build network. See the README.</Requires>

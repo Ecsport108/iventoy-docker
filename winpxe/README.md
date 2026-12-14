@@ -18,7 +18,7 @@ All of it comes from a stock Windows ISO that you supply, or that the optional b
 | Secure Boot | On, with Microsoft-signed files only | Through iVentoy's own Secure Boot modes (its ByPass mode enrolls a key on each device once) |
 | License | MIT (scripts); dnsmasq, Samba, wimlib: GPL, unmodified Ubuntu packages | iVentoy Free: **non-commercial use only** |
 | What it boots | Windows installs (one ISO) | Any ISO, from a menu |
-| Capabilities | 7, all within Docker's default set (Samba switches users per connection) | `NET_BIND_SERVICE` only, or none with its own IP |
+| Capabilities | 5, all within Docker's default set (Samba switches users per connection); read-only root filesystem | `NET_BIND_SERVICE` only, or none with its own IP |
 | Web UI | None: everything is set in the template | Yes |
 
 ## Boot managers and Secure Boot certificates
@@ -55,7 +55,7 @@ Then just network-boot the device again. If it refuses both, its Secure Boot key
 4. Apply. The first start copies WinPE and the install image out of the ISO (a few minutes); the log ends with `network boot (proxy DHCP + TFTP) running`.
 5. Network-boot devices once, from the firmware's one-time boot menu (F12 or similar), and keep the disk first in the boot order.
 
-**Ports** (on the container's own IP): 67, 4011 and 69/udp (proxy DHCP, TFTP), 445/tcp (SMB). **Capabilities:** the template drops all and adds back `NET_BIND_SERVICE` (the ports above), and `SETUID`, `SETGID`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER` and `KILL` for the services' own users and files. That's less than Docker gives an ordinary container. Not privileged; `no-new-privileges` is set. The proxy DHCP answers come from a small responder of this project's own (`winpxe-proxydhcp`) on plain UDP sockets, so it needs no network-administration rights (`NET_ADMIN`, `NET_RAW`): dnsmasq's DHCP mode demands those, even for proxy DHCP, so dnsmasq only does TFTP here.
+**Ports** (on the container's own IP): 67, 4011 and 69/udp (proxy DHCP, TFTP), 445/tcp (SMB). **Capabilities:** the template drops all and adds back `NET_BIND_SERVICE` (the ports above), and `SETUID`, `SETGID`, `CHOWN` and `KILL` so the container can run its parts as their own users and stop them. That's less than Docker gives an ordinary container. Not privileged; `no-new-privileges` is set, and the root filesystem is read-only (the template mounts in-memory folders for the little that changes at run time). The proxy DHCP answers come from a small responder of this project's own (`winpxe-proxydhcp`) on plain UDP sockets, so it needs no network-administration rights (`NET_ADMIN`, `NET_RAW`): dnsmasq's DHCP mode demands those, even for proxy DHCP, so dnsmasq only does TFTP here.
 
 ## Menu or zero-touch
 
@@ -78,7 +78,9 @@ The answer file is `autounattend.xml` in the appdata `autoinstall/` folder, or g
 ## Security
 
 - The share is **read-only**, for one user (`pxe`) with a random password generated on first start (`/config/.smb-password`). WinPE carries that password, so **any device that can network-boot from the container can read the share**: the answer file (with your local admin password) and the enrollment package. That's the same exposure as any network install server. Keep the container on a build network, and remember the enrollment token's 90-day life.
+- The share answers only the container's own subnet (the one proxy DHCP reaches), speaks SMB 3 only and requires signing; no guest or anonymous access.
 - Nothing is served beyond the install: no web UI, no other shares.
+- **Least privilege inside the container.** Only a small supervisor and Samba (which switches to the share's user per connection) run as root. Everything that downloads, unpacks or writes `/config` runs as `nobody:users` (99:100, Unraid's usual owner for appdata), and so does the log watcher. The proxy DHCP responder and dnsmasq bind their ports and then run as `nobody`. On first start the container gives existing `/config` files to 99:100. If you turn on the Windows ISO builder, the ISO folder must be writable by 99 (Unraid's `isos` share normally is).
 
 ## Volumes
 

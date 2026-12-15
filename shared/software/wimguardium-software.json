@@ -70,7 +70,7 @@
                    { "url": "https://aka.ms/vc14/vc_redist.arm64.exe", "signer": "Microsoft Corporation", "args": "/install /quiet /norestart" } ] },
     { "name": ".NET Framework 3.5 (includes 2.0 and 3.0)", "level": "supported",
       "sources": [ { "feature": "NetFx3" } ] },
-    { "name": "Visual Studio Tools for Office runtime", "level": "supported",
+    { "name": "Visual Studio Tools for Office runtime", "level": "all",
       "sources": [ { "winget": "Microsoft.VSTOR" } ] },
     { "name": "Visual C++ 2013 (x64)", "level": "all", "sources": [ { "winget": "Microsoft.VCRedist.2013.x64" } ] },
     { "name": "Visual C++ 2013 (x86)", "level": "all", "sources": [ { "winget": "Microsoft.VCRedist.2013.x86" } ] },

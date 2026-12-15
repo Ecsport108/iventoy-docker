@@ -2,7 +2,7 @@
 # wimguardium entrypoint -- network installs of Windows with Secure Boot on, served with
 # Microsoft's own signed boot files (no shim, no key enrollment on the device).
 #
-# It keeps a stock Windows ISO (optional builder), your answer file, drivers, enrollment
+# It keeps a current stock Windows ISO (or yours), your answer file, drivers, enrollment
 # package and first-logon software ready, and serves them:
 #   * proxy DHCP (wimguardium-proxydhcp) + TFTP (dnsmasq): the device's firmware loads Microsoft's boot manager,
 #     which loads WinPE (the ISO's Windows Setup PE plus a small start script)
@@ -22,10 +22,8 @@
 #                                      boot (FALLBACK_EXPIRY_DAYS later it is tried again)
 #   FALLBACK_EXPIRY_DAYS  30
 #   AUTO_UPDATE_SCHEDULE  ""        -> HHMM: also re-check everything daily at that time
-#   AUTOUNATTEND_URL, AUTOUNATTEND_AUTO_UPDATE, WINDOWS_ISO, WINDOWS_ISO_AUTO_UPDATE,
-#   WINDOWS_ISO_LANG, WINDOWS_ISO_EDITION, RST_DRIVERS, RST_DRIVERS_AUTO_UPDATE,
-#   PROVISIONING_PACKAGE, WINDOWS_UPDATE_DRIVERS, OEM_DRIVERS, CHIP_DRIVERS,
-#   BLOCK_FIRMWARE_INSTALLERS, RUNTIMES  -> see the README
+#   AUTOUNATTEND_URL, WINDOWS_ISO_TYPE, WINDOWS_ISO_LANG, PROVISIONING_PACKAGE,
+#   OEM_DRIVERS, CHIP_DRIVERS, RUNTIMES  -> see the README
 #
 # Volumes: /config (settings, answer file, software, served files), /iso (Windows ISO).
 
@@ -108,17 +106,23 @@ fi
 # one is still running (a long build overrunning into the next trigger, or an
 # early schedule time just after boot) simply skips instead of colliding on the
 # shared work/output dirs. (vars inside the ( ) subshell don't leak, so no local.)
+
+# Your own ISOs: any in the ISO folder the builder did not make (it leaves a .built record
+# beside its own). One of yours is served instead of the built one.
+user_isos() { local f; for f in "$ISO_DIR"/*.[iI][sS][oO]; do [ -f "$f" ] && [ ! -f "$f.built" ] && basename "$f"; done; true; }
 build_iso_once() {
-  local on="${WINDOWS_ISO:-false}"; [ "${on,,}" = "true" ] || return 0
+  local mine; mine=$(user_isos | paste -sd " ")
+  if [ -n "$mine" ]; then log "serving your ISO ($mine); the Windows ISO builder is idle"; return 0; fi
   (
     flock -n 200 || { log "ISO build already in progress; skipping this pass"; exit 0; }
-    au="${WINDOWS_ISO_AUTO_UPDATE:-true}"
-    args=( --target latest --out "$ISO_DIR" --work "$CONFIG/winiso-work" --out-name Windows11 --delete-old )
+    t="${WINDOWS_ISO_TYPE:-consumer}"; t="${t,,}"
+    case "$t" in
+      consumer)   media=consumer ;;
+      enterprise) media=business ;;
+      *) log "WARNING: WINDOWS_ISO_TYPE='${WINDOWS_ISO_TYPE}' is not consumer or enterprise; using consumer"; media=consumer ;;
+    esac
+    args=( --out "$ISO_DIR" --work "$CONFIG/winiso-work" --out-name Windows11 --media "$media" )
     [ -n "${WINDOWS_ISO_LANG:-}" ] && args+=( --lang "$WINDOWS_ISO_LANG" )
-    args+=( --edition "${WINDOWS_ISO_EDITION:-Pro}" )
-    # Frozen: keep the ISO first built (don't chase newer Windows builds); a changed
-    # WINDOWS_ISO_EDITION still rebuilds.
-    [ "${au,,}" != "true" ] && args+=( --keep-build )
     log "ISO builder: winiso-build ${args[*]}"
     /usr/local/bin/winiso-build "${args[@]}" 2>&1 | sed -u 's/^/[winiso] /' \
       || log "WARNING: Windows ISO build failed; leaving any existing ISO in place"
@@ -145,7 +149,6 @@ build_ppkg_once() {
 # to C:\Windows\Setup\Software, and wimguardium-stage adds the script's call to the served
 # answer file's FirstLogon commands. Only with an answer file that has FirstLogon commands.
 stage_on() {
-  [ -n "$(wimguardium-software-args)" ] || return 1
   grep -lsq '<FirstLogonCommands>' "$AUTOINSTALL_DIR"/* 2>/dev/null
 }
 listing(){ ( cd "$1" 2>/dev/null && find . -type f -printf '%p %s %T@\n' | sort ); }
@@ -157,8 +160,6 @@ stage_software() {
     for f in "$STAGE_SCRIPT" "$STAGE_TOOLS"; do
       cmp -s "$f" "$dir/$(basename "$f")" || cp -f "$f" "$dir/"
     done
-    # Nothing else (e.g. the stage's files under an earlier name).
-    find "$dir" -maxdepth 1 -type f ! -name "$(basename "$STAGE_SCRIPT")" ! -name "$(basename "$STAGE_TOOLS")" -delete
     # Your software folder: linked, and synced from there to the install share by wimguardium-stage.
     if [[ "$(wimguardium-software-args)" == *" -Software"* ]]; then
       [ -L "$sw" ] || { rm -rf "$sw"; ln -s "$SOFTWARE_DIR" "$sw"; }
@@ -177,25 +178,16 @@ stage_software() {
 }
 
 
-# Drivers for WinPE ($WinPEDriver$: Intel RST/VMD, your extra drivers) and your custom
+# Drivers for WinPE ($WinPEDriver$: Intel RST/VMD, always current, and your extra drivers) and your custom
 # content, packed by winject-build; wimguardium-stage splits it
 # between WinPE and the install share. (The software stage goes to the share directly.)
 build_inject_once() {
-  local drv="${RST_DRIVERS:-false}"; drv="${drv,,}"
   local custom=no prov=no
   [ -d "$INJECT_SRC" ] && [ -n "$(ls -A "$INJECT_SRC" 2>/dev/null)" ] && custom=yes
   prov_on && [ -n "$(find "$PROV_OUT" -type f 2>/dev/null | head -n1)" ] && prov=yes
-  if [ "$drv" != "true" ] && [ "$custom" != "yes" ] && [ "$prov" != "yes" ]; then
-    rm -f "$INJECT_OUT/injection.zip"; return 0
-  fi
   (
     flock -n 200 || { log "injection build already in progress; skipping this pass"; exit 0; }
-    au="${RST_DRIVERS_AUTO_UPDATE:-true}"
-    if [ "$drv" = "true" ] && [ "${au,,}" != "true" ] && [ -f "$INJECT_OUT/injection.zip" ]; then
-      log "RST driver auto-update off and injection.zip present; keeping it"; exit 0
-    fi
     args=( --out "$INJECT_OUT" --out-name injection --work "$CONFIG/winject-work" )
-    [ "$drv" = "true" ] || args+=( --no-drivers )
     [ "$custom" = "yes" ] && args+=( --src "$INJECT_SRC" )
     [ "$prov" = "yes" ] && args+=( --src "$PROV_OUT" )
     log "injection builder: winject-build ${args[*]}"
@@ -217,12 +209,7 @@ build_autounattend_once() {
     # Unraid templates can hold the link XML-escaped more than once. (The "\&" matters: in
     # bash 5.2 a bare & in the replacement stands for the matched text.)
     url="$AUTOUNATTEND_URL"; for _ in 1 2 3; do url="${url//&amp;/\&}"; done
-    out="$AUTOINSTALL_DIR/autounattend.xml"; stamp="$CONFIG/.autounattend-url"
-    cur=$(printf '%s' "$url" | sha256sum | cut -d' ' -f1)
-    au="${AUTOUNATTEND_AUTO_UPDATE:-true}"
-    if [ "${au,,}" != "true" ] && [ -f "$out" ] && [ "$(cat "$stamp" 2>/dev/null)" = "$cur" ]; then
-      log "answer file: auto-update off and the link is unchanged; keeping autounattend.xml"; exit 0
-    fi
+    out="$AUTOINSTALL_DIR/autounattend.xml"
     if ! [[ "$url" =~ ^https://(www\.)?schneegans\.de/windows/unattend-generator/[^?]*\?.+ ]]; then
       log "WARNING: AUTOUNATTEND_URL is not a schneegans.de unattend-generator link with settings; ignoring it"; exit 0
     fi
@@ -240,7 +227,6 @@ build_autounattend_once() {
       [ -f "$out" ] && log "answer file updated from the generator link" || log "answer file generated from the generator link"
       mv -f "$tmp" "$out"
     fi
-    echo "$cur" > "$stamp"
   ) 200>"$CONFIG/.autounattend.lock"
 }
 
@@ -335,13 +321,11 @@ esac
 [ "$(id -u)" = 0 ] || die "start the container as root (the default): it runs its own parts unprivileged"
 mkdir -p "$RUN_DIR" && chown "$BUILDER_UID:$BUILDER_GID" "$RUN_DIR" || die "cannot set up $RUN_DIR"
 rm -f "$RUN_DIR/staged"   # set again by the first staging pass of this start
-# /config belongs to the builder user (this also takes over files an older version left
-# owned by root).
+# /config belongs to the builder user.
 [ "$(stat -c %u "$CONFIG")" = 0 ] && chmod 0755 "$CONFIG"
 find "$CONFIG" -xdev \! -user "$BUILDER_UID" -exec chown -h "$BUILDER_UID:$BUILDER_GID" {} + 2>/dev/null \
   || log "WARNING: could not give every file in $CONFIG to user $BUILDER_UID"
-on="${WINDOWS_ISO:-false}"
-if [ "${on,,}" = true ] && ! as_builder test -w "$ISO_DIR"; then
+if [ -z "$(user_isos)" ] && ! as_builder test -w "$ISO_DIR"; then
   log "WARNING: the ISO folder is not writable by user $BUILDER_UID (Unraid's nobody); the Windows ISO builder cannot save there"
 fi
 

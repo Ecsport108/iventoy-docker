@@ -3,7 +3,7 @@
 # devices to Microsoft Entra ID (and so auto-enrolls them in Intune), without Windows
 # Configuration Designer and without a Global Administrator.
 #
-# BETA / best-effort: the bulk-token request uses the same undocumented Entra endpoint
+# The bulk-token request uses the same undocumented Entra endpoint
 # Windows Configuration Designer uses (login.microsoftonline.com/webapp/bulkaadjtoken).
 # Microsoft can change it at any time; when it fails, the current package is kept.
 #

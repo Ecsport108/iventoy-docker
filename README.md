@@ -4,18 +4,28 @@
 
 Network installs of Windows 11 with **Secure Boot on**, using only Microsoft's own signed boot files. There's no shim and no key to enroll, and nothing changes on the device. Built and tested for **Unraid**; it should run on any Linux Docker host.
 
-> I built this for my own use and I'm sharing it publicly in case it's useful to you. It comes with no guarantees: **use at your own discretion.**
-
-**Where it came from.** WIMguardium started as `iventoy-docker`, a hardened container for the iVentoy PXE server. Getting iVentoy to install Windows unattended needed more and more of its own pieces: an ISO builder, driver injection, an answer-file copy, an enrollment package, and a first-logon software stage. Then it turned out a network install with Secure Boot on needs no third-party boot loader at all. Microsoft's own boot manager does the job. So the project grew into its own install server, built around **first-party Secure Boot**, and iVentoy is no longer part of it. The name is a nod to the levitation charm and to Windows Imaging (`.wim`) files, which it lifts onto devices over the network.
+**Where it came from.** WIMguardium started as `iventoy-docker`, a hardened container for the iVentoy PXE server. Getting iVentoy to install Windows unattended needed more and more of its own pieces: an ISO builder, driver injection, an answer-file copy, an enrollment package, and a first-logon software stage. Then it turned out a network install with Secure Boot on needs no third-party boot loader at all. Microsoft's own boot manager does the job. So the project grew into its own install server, built around **first-party Secure Boot**. The name is a nod to the levitation charm and to Windows Imaging (`.wim`) files, which it lifts onto devices over the network.
 
 ## How it works
 
 1. A device network-boots (UEFI). The container answers as **proxy DHCP**: your existing DHCP server still hands out the address, and the container only adds "boot `bootmgfw.efi` from me". It hands out no addresses.
 2. The device downloads **Microsoft's Windows boot manager** over TFTP. Its firmware checks the signature against its own Secure Boot keys, exactly as it does for Windows on its disk.
-3. The boot manager loads **WinPE** (the Windows Setup environment from your ISO) over TFTP, along with the drivers WinPE needs.
+3. The boot manager loads **WinPE** (the Windows Setup environment from the ISO) over TFTP, along with the drivers WinPE needs.
 4. WinPE connects to the container's **SMB share** and installs Windows from the ISO's `install.wim`, with your answer file, drivers and first-logon payload.
 
-All of it comes from a stock Windows ISO that you supply, or that the optional builder fetches from Microsoft. Files are copied out of the ISO; the ISO itself is never changed.
+All of it comes from a stock Windows 11 ISO, which the container builds from Microsoft's own catalog and keeps current (or one you supply). Files are copied out of the ISO; the ISO itself is never changed.
+
+## Features
+
+- **First-party Secure Boot.** Devices boot Microsoft-signed files only. Both the 2023- and the 2011-signed boot manager are served, and devices that refuse one can get the other automatically. See [Boot managers](#boot-managers-and-secure-boot-certificates).
+- **Menu or zero-touch.** A device shows one *Install Windows* entry and waits for Enter, or installs straight away on a build network. See [Menu or zero-touch](#menu-or-zero-touch).
+- **Your answer file, or a generator link.** Use any `autounattend.xml`, or paste a Schneegans generator link and the container generates and refreshes the file. See [The install](#the-install).
+- **Current Windows 11 ISO.** The container builds the current Windows 11 release from Microsoft's catalog, with every edition of the consumer or the business (Enterprise) media, so your answer file picks the edition. Drop in your own ISO to use it instead. See [Windows 11 ISO](#windows-11-iso).
+- **Storage drivers for WinPE.** The current Intel RST/VMD drivers come straight from Intel, so WinPE sees NVMe disks on modern Intel machines. Add your own WinPE drivers (e.g. for a dock's network adapter) and files for the new Windows. See [Drivers for WinPE and custom files](#drivers-for-winpe-and-custom-files).
+- **Entra enrollment package (optional).** A bulk-enrollment `enroll.ppkg` that joins each device to Entra ID and Intune, renewed automatically. See [Entra enrollment package](#optional-entra-enrollment-package).
+- **Software at first logon.** Drivers (Windows Update, then the manufacturer's business tool), runtimes, and your own software, including Microsoft 365 Apps, all installed during the build for all users. See [Software at first logon](#software-at-first-logon).
+- **No vendor software from the firmware.** Programs that the firmware pushes into Windows (WPBT) are blocked. See [Software installs from firmware](#software-installs-from-firmware).
+- **Always current.** The ISO, Intel drivers, answer file and enrollment token are checked at each start (or daily) and renewed when there's something newer. See [Updates](#updates).
 
 | | |
 |---|---|
@@ -24,6 +34,19 @@ All of it comes from a stock Windows ISO that you supply, or that the optional b
 | What it boots | Windows installs, from one ISO |
 | Capabilities | 5, all within Docker's default set (Samba switches users per connection); read-only root filesystem; not privileged |
 | Web UI | None: everything is set in the template |
+
+## Install on Unraid
+
+1. Docker tab → **Add Container** → Template URL:
+   `https://raw.githubusercontent.com/Trelfer/wimguardium/main/unraid/wimguardium.xml`
+2. **Network Type: Custom: br0** (or the interface of your build VLAN) with a **fixed IP outside your DHCP server's pool**. The container must be on the same network segment as the devices: proxy DHCP answers broadcasts.
+3. Check the two paths:
+   - **Appdata** `/mnt/user/appdata/wimguardium`.
+   - **ISO folder** `/mnt/user/isos/wimguardium`, read-write: the container builds `Windows11.iso` there. To serve [your own ISO](#windows-11-iso) instead, put it in the folder.
+4. Apply. The first start downloads Windows from Microsoft and builds the ISO (a multi-GB download; it runs in the background), then copies WinPE and the install image out of it. The log ends with `network boot (proxy DHCP + TFTP) running`.
+5. Network-boot devices once, from the firmware's one-time boot menu (F12 or similar), and keep the disk first in the boot order.
+
+**Ports** (on the container's own IP): 67, 4011 and 69/udp (proxy DHCP, TFTP), 445/tcp (SMB). **Capabilities:** the template drops all and adds back `NET_BIND_SERVICE` (the ports above), and `SETUID`, `SETGID`, `CHOWN` and `KILL` so the container can run its parts as their own users and stop them. That's less than Docker gives an ordinary container. Not privileged; `no-new-privileges` is set, and the root filesystem is read-only (the template mounts in-memory folders for the little that changes at run time). The proxy DHCP answers come from a small responder of this project's own (`wimguardium-proxydhcp`) on plain UDP sockets, so it needs no network-administration rights (`NET_ADMIN`, `NET_RAW`): dnsmasq's DHCP mode demands those, even for proxy DHCP, so dnsmasq only does TFTP here.
 
 ## Boot managers and Secure Boot certificates
 
@@ -48,19 +71,6 @@ The ISO carries both, and the container serves both:
 
 Then just network-boot the device again. If it refuses both, its Secure Boot keys are unusual (a firmware update, or *Restore factory keys* in its setup, usually fixes that); the log says so and takes it off the list. The automatic list is `/config/boot-fallback/`, one file per device; delete a file to take a device off early.
 
-## Install on Unraid
-
-1. Docker tab → **Add Container** → Template URL:
-   `https://raw.githubusercontent.com/Trelfer/wimguardium/main/unraid/wimguardium.xml`
-2. **Network Type: Custom: br0** (or the interface of your build VLAN) with a **fixed IP outside your DHCP server's pool**. The container must be on the same network segment as the devices: proxy DHCP answers broadcasts.
-3. Check the two paths:
-   - **Appdata** `/mnt/user/appdata/wimguardium`.
-   - **ISO folder** with your Windows 11 ISO, named `Windows11.iso` or the only `.iso` in the folder. Read-only is fine unless you enable the [Windows ISO builder](#optional-windows-11-iso-builder-beta).
-4. Apply. The first start copies WinPE and the install image out of the ISO (a few minutes); the log ends with `network boot (proxy DHCP + TFTP) running`.
-5. Network-boot devices once, from the firmware's one-time boot menu (F12 or similar), and keep the disk first in the boot order.
-
-**Ports** (on the container's own IP): 67, 4011 and 69/udp (proxy DHCP, TFTP), 445/tcp (SMB). **Capabilities:** the template drops all and adds back `NET_BIND_SERVICE` (the ports above), and `SETUID`, `SETGID`, `CHOWN` and `KILL` so the container can run its parts as their own users and stop them. That's less than Docker gives an ordinary container. Not privileged; `no-new-privileges` is set, and the root filesystem is read-only (the template mounts in-memory folders for the little that changes at run time). The proxy DHCP answers come from a small responder of this project's own (`wimguardium-proxydhcp`) on plain UDP sockets, so it needs no network-administration rights (`NET_ADMIN`, `NET_RAW`): dnsmasq's DHCP mode demands those, even for proxy DHCP, so dnsmasq only does TFTP here.
-
 ## Menu or zero-touch
 
 | Variable | Default | Meaning |
@@ -75,7 +85,7 @@ Then just network-boot the device again. If it refuses both, its Secure Boot key
 - **Other answer files** run through Windows Setup, which installs from the share. (A network-booted WinPE makes Setup look for a Windows Deployment Services server; the container clears the boot information it reads that from, once the share is connected, so Setup runs as it does from a USB stick. Setup carries the drivers WinPE loaded into the new Windows; not yet confirmed on Intel VMD hardware.)
 - **No answer file:** Windows Setup runs interactively, installing from the share.
 
-The answer file is `autounattend.xml` in the appdata `autoinstall/` folder, or generated from your [Schneegans link](#answer-file-from-a-schneegans-generator-link). It is served as a copy with the additions described below (the software stage's first-logon command, the firmware-installer block); your file is never changed. Your answer file usually holds a local admin password, so keep it in appdata and out of any repository.
+The answer file is `autounattend.xml` in the appdata `autoinstall/` folder, or generated from your [Schneegans link](#answer-file-from-a-schneegans-generator-link). It picks the Windows edition to install from the ISO. It is served as a copy with two additions: the [software stage's](#software-at-first-logon) first-logon command and the [firmware-installer block](#software-installs-from-firmware). Your file is never changed. Your answer file usually holds a local admin password, so keep it in appdata and out of any repository.
 
 ### Answer file from a Schneegans generator link
 
@@ -84,63 +94,35 @@ If you build your `autounattend.xml` with Christoph Schneegans' [unattend genera
 | Variable | Default | Meaning |
 |---|---|---|
 | `AUTOUNATTEND_URL` | *(empty)* | Your generator link. The container generates `/config/autoinstall/autounattend.xml` from it (replacing a hand-placed one). The link holds your local admin password, so it's never logged; mask it |
-| `AUTOUNATTEND_AUTO_UPDATE` | `true` | `true`: regenerate at each update check. `false`: generate once, and again only when the link changes. **Highly recommended with `WINDOWS_ISO_AUTO_UPDATE=true`**, since a new Windows build may need the generator's newest fixes |
 
-At each check the container downloads the generator's output for your link (one request, about 66 KB) and compares it with the current file. **It only replaces the file when the output actually differs**, so an unchanged result changes nothing that is served. If the site can't be reached or returns something that isn't an answer file, the current file stays. The generator is actively maintained and tracks new Windows releases, so regenerating picks up its fixes. The flip side: its changes reach your builds untested, the same as with the other auto-updates.
+At each update check the container downloads the generator's output for your link (one request, about 66 KB) and compares it with the current file. **It only replaces the file when the output actually differs**, so an unchanged result changes nothing that is served. If the site can't be reached or returns something that isn't an answer file, the current file stays. The generator is actively maintained and tracks new Windows releases, so regenerating picks up its fixes for new Windows builds.
 
-## Updates
+## Windows 11 ISO
 
-The container is a thin **orchestrator**: the image holds scripts and standard Ubuntu packages, and no Windows media. Anything that changes with Windows releases (the ISO, Intel drivers, the answer file, the enrollment token) is fetched or renewed by the container itself, if you turn those options on. The image on `ghcr.io` changes rarely; update it the usual Unraid way (Docker tab "apply update", the Auto Update plugin, or Appdata Backup).
+The container keeps a current, **stock** Windows 11 install ISO in the ISO folder, so you don't download it by hand. Microsoft's catalog only ever serves the *current* release, so there's no release to pick, only which media.
 
-`AUTO_UPDATE_SCHEDULE` controls when the container checks for a newer Windows ISO, Intel drivers, answer file and enrollment token:
-
-| Value | Behavior |
-|---|---|
-| *(empty, default)* | Check once at container start. Ideal if the container restarts nightly (e.g. Appdata Backup) |
-| `0030` (an `HHMM` time) | Check at start **and** daily at that local time (here 12:30 AM). For containers that stay up for weeks |
-
-Every check is a no-op when nothing is newer, so it's safe to run often.
-
-## Optional: Windows 11 ISO builder (beta)
-
-Keeps a current, **stock** Windows 11 install ISO in your `/iso` folder automatically, so you don't download it by hand. It's **off by default**; set `WINDOWS_ISO=true` to turn it on. Microsoft's catalog only ever serves the *current* release, so there's no release to pick: just on/off, whether to chase newer builds, and which edition to carry.
-
-> **Beta, best-effort, no guarantees.** It relies on undocumented Microsoft catalog behavior and may break at any Windows release. It produces *unmodified* Microsoft media: it doesn't touch the image, and you are responsible for your own Windows licensing.
-
-How it works: it asks Microsoft's own Windows Update catalog for the current Windows 11 ESD (consumer, or business for Enterprise), downloads it, verifies its SHA-256, and reconstructs a bootable ISO entirely in userspace (`wimlib-imagex` + `genisoimage`), keeping the media's own Microsoft-signed boot files. The result is always `/iso/Windows11.iso`, replaced in place.
+It asks Microsoft's own Windows Update catalog for the current Windows 11 ESD, downloads it, verifies its SHA-256, and reconstructs a bootable ISO entirely in userspace (`wimlib-imagex` + `genisoimage`), keeping the media's own Microsoft-signed boot files. The result is always `/iso/Windows11.iso`, replaced in place when Microsoft ships a newer build. The ISO is *unmodified* Microsoft media; you are responsible for your own Windows licensing.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `WINDOWS_ISO` | `false` | `true` builds `/iso/Windows11.iso` (the current release) |
-| `WINDOWS_ISO_AUTO_UPDATE` | `true` | When `WINDOWS_ISO=true`: `true` rebuilds it as Microsoft ships newer builds; `false` keeps the one first built |
+| `WINDOWS_ISO_TYPE` | `consumer` | `consumer`: Microsoft's consumer media (Home, Pro, Education, and their N and other variants). `enterprise`: Microsoft's business media (Enterprise, Pro, Education, and their variants). Changing it rebuilds the ISO |
 | `WINDOWS_ISO_LANG` | `en-us` | Media language |
-| `WINDOWS_ISO_EDITION` | `Pro` | The one edition the ISO carries: `Pro`, `Home`, `Education`, `Pro Education`, `Pro for Workstations`, `Enterprise`, an N variant (e.g. `Pro N`), or `Home Single Language`. `all` keeps every consumer edition. Changing it rebuilds the ISO |
 
-**Edition:** the ISO carries just the edition you pick (smaller ISO, faster network installs). Pick the one your answer file installs: an answer file that selects "Windows 11 Pro" fails on a Home-only ISO. `Enterprise` editions come from Microsoft's business (volume) ESD, all others from the consumer ESD; the edition image itself is exported unmodified.
+The ISO carries every edition of its media, and your answer file picks the one to install.
+
+**Your own ISO.** Put any Windows 11 ISO of your own in the ISO folder and the container serves it instead; the builder stays idle while it's there (and the folder may then be read-only). The builder recognizes its own ISO by the `Windows11.iso.built` record beside it, so any other `.iso` is yours. Keep only one of your own in the folder. Remove it to go back to the built one.
 
 Notes:
-- `/iso` must be mapped **read-write** for this, and writable by user 99 (Unraid's `isos` share normally is).
+- The ISO folder must be writable by user 99 for the builder (Unraid's `isos` share normally is).
 - The first build downloads a multi-GB ESD and takes a while; it runs in the background, and the container starts serving as soon as the ISO exists.
 - The ISO is UDF + ISO 9660, like Microsoft's own media, so `sources/install.wim` stays one file even past 4 GiB. After packaging, the builder reads `install.wim` back out of the ISO and checks its hash.
+- It relies on Microsoft's Windows Update catalog, which isn't a documented interface. If a build fails, the current ISO stays and the log says why.
 
-## Optional: drivers for WinPE and custom files (beta)
+## Drivers for WinPE and custom files
 
-On modern Intel machines, WinPE often can't see the NVMe disk until the **Intel RST/VMD storage driver** is loaded. With `RST_DRIVERS=true` the container **pulls the current Intel RST/VMD drivers straight from Intel's download CDN**, extracts them in userspace, and loads them into WinPE. Off by default.
+On modern Intel machines, WinPE often can't see the NVMe disk until the **Intel RST/VMD storage driver** is loaded. The container **pulls the current Intel RST/VMD drivers straight from Intel's download CDN**, extracts them in userspace, and loads them into WinPE. Schneegans' `pe.cmd` also adds them to the new Windows.
 
-> **Beta, best-effort, no guarantees.** It relies on Intel's undocumented download-redirect behavior and the internal packing of `SetupRST.exe`; either can change at any Intel release. It stages *unmodified* Intel driver files.
-
-How it works: for each Intel generation it covers, it resolves that generation's *current* driver via Intel's `cdrdv2` content redirect, downloads `SetupRST.exe`, and extracts the `.inf/.sys/.cat` (via `7z`, twice: the driver is a zip embedded in the installer). Drivers go under `$WinPEDriver$\`, which the container puts into WinPE; Schneegans' `pe.cmd` also adds them to the new Windows.
-
-**Custom content** goes in the appdata folder `injection/custom/`:
-- `$WinPEDriver$\<name>\`: extra drivers for WinPE, e.g. a USB or dock network adapter (see below).
-- Anything else, e.g. `$OEM$\$$\Setup\Scripts\enroll.ppkg` (or let the [enrollment package option](#optional-entra-enrollment-package-beta) manage that one), is served from the install share for `pe.cmd` to copy into the new Windows.
-
-Custom content is used even when `RST_DRIVERS=false`.
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `RST_DRIVERS` | `false` | `true` pulls the current Intel RST/VMD storage drivers (every Intel client generation in the table below, each tracking its latest version) |
-| `RST_DRIVERS_AUTO_UPDATE` | `true` | When `RST_DRIVERS=true`: `true` re-pulls newer Intel drivers when available; `false` keeps those first pulled |
+For each Intel generation it covers, it resolves that generation's *current* driver via Intel's `cdrdv2` content redirect, downloads `SetupRST.exe`, and extracts the `.inf/.sys/.cat` (via `7z`, twice: the driver is a zip embedded in the installer). The files are *unmodified* Intel drivers.
 
 | Intel page id | Covers | Driver |
 |---|---|---|
@@ -149,19 +131,19 @@ Custom content is used even when `RST_DRIVERS=false`.
 | `849936` | 12th–15th Gen + Core Ultra Series 1/2 | `iaStorVD` (VMD) |
 | `920456` | Core Ultra Series 3 | `iaStorVD21` (VMD) |
 
-WinPE loads every staged driver but only the one matching the booting machine binds, so stacking all generations is safe. VMD exists only on 11th-Gen-and-newer; the 8th–11th-Gen packages are the older SATA-RAID driver, relevant only if that firmware is in RAID mode. If Intel changes `SetupRST.exe`'s packing, the build fails safe: it logs and keeps the last good set.
+WinPE loads every staged driver but only the one matching the booting machine binds, so stacking all generations is safe. VMD exists only on 11th-Gen-and-newer; the 8th–11th-Gen packages are the older SATA-RAID driver, relevant only if that firmware is in RAID mode. The pull relies on Intel's download redirect and the packing of `SetupRST.exe`, neither of them documented. If either changes, the build fails safe: it logs and keeps the last good set.
 
-### USB / dock network adapters
+**Custom content** goes in the appdata folder `injection/custom/`:
+- `$WinPEDriver$\<name>\`: extra drivers for WinPE (see below).
+- Anything else, e.g. `$OEM$\$$\Setup\Scripts\enroll.ppkg` (or let the [enrollment package option](#optional-entra-enrollment-package) manage that one), is served from the install share for `pe.cmd` to copy into the new Windows.
 
-WinPE needs the network to reach the install share. Most onboard and common USB adapters work with WinPE's own drivers, but many USB-C docks and USB Ethernet adapters (e.g. ASIX AX88179, some Realtek variants) have none, and WinPE stops at *"Could not reach the install share"*. To fix it, add that adapter's driver:
+### Extra WinPE drivers
 
-1. On a Windows machine with the dock or adapter attached, find the chip: *Device Manager → the adapter → Properties → Details → Hardware Ids* (e.g. `USB\VID_0B95&PID_1790`), or run `Get-PnpDevice -Class Net | Format-List FriendlyName,HardwareID`.
-2. Get the vendor's **Windows 10/11 x64** driver (the `.inf`, `.sys` and `.cat` files, not a setup `.exe`; extract the installer with 7-Zip if that's all there is). On a machine where the adapter already works, `pnputil /export-driver` exports the installed one.
-3. Put the files in their own subfolder: `injection/custom/$WinPEDriver$/<name>/` (e.g. `$WinPEDriver$/ASIX-AX88179/`). The container picks them up for the next boot.
+WinPE needs a network driver to reach the install share. Most onboard and common USB adapters work with WinPE's own drivers; some USB-C docks and USB Ethernet adapters don't, and WinPE stops at *"Could not reach the install share"*.
 
-These drivers are site-specific, so the image never ships any: add only the ones your docks need. **Not every dock can network-boot:** that depends on the laptop firmware supporting the dock's chip. If no network-boot entry appears, try a different dock or adapter.
+Put each extra driver, as its `.inf`, `.sys` and `.cat` files (Windows 10/11 x64), in its own subfolder: `injection/custom/$WinPEDriver$/<name>/`. The container picks them up for the next boot. Not every dock can network-boot: that depends on the laptop firmware supporting the dock's chip.
 
-## Optional: Entra enrollment package (beta)
+## Optional: Entra enrollment package
 
 Set `PROVISIONING_PACKAGE=true` and the container keeps a current **`enroll.ppkg`** at `$OEM$\$$\Setup\Scripts\enroll.ppkg` in the install payload. That's a Windows provisioning package carrying a **bulk enrollment token**: applied on a new device (for example by your answer file's first-logon script), it joins the device to Microsoft Entra ID and, through MDM auto-enrollment, to Intune. Nobody has to run Windows Configuration Designer, and the token never lapses, because the container renews it.
 
@@ -169,7 +151,7 @@ Set `PROVISIONING_PACKAGE=true` and the container keeps a current **`enroll.ppkg
 |---|---|---|
 | `PROVISIONING_PACKAGE` | `false` | `true` keeps a current bulk-enrollment `enroll.ppkg` in the install payload |
 
-> **Beta, best-effort, no guarantees.** The token request uses the same **undocumented** Entra endpoint Windows Configuration Designer uses. Microsoft can change it at any time. When a renewal fails, the container keeps the current package (it stays valid until its own expiry) and says so in the log.
+The token request uses the same Entra endpoint Windows Configuration Designer uses, which Microsoft doesn't document. When a renewal fails, the container keeps the current package (it stays valid until its own expiry) and says so in the log.
 
 **One-time setup.**
 
@@ -179,7 +161,7 @@ Set `PROVISIONING_PACKAGE=true` and the container keeps a current **`enroll.ppkg
 **After that it's automatic.** At every update check, the container:
 
 - renews its stored sign-in. Entra hands back a new one each time, so it never goes stale as long as the container checks at least once every 90 days.
-- requests a new **90-day** bulk token when the current one has 30 days or less left (Entra rejects lifetimes near the old 180-day maximum) and builds `enroll.ppkg` from it.
+- requests a new **90-day** bulk token when the current one has 30 days or less left and builds `enroll.ppkg` from it.
 
 You only sign in again if the stored sign-in is revoked: the account's password is reset, its sessions are revoked, it's disabled, a policy starts forcing periodic sign-in, or the container is off for more than 90 days. The log then shows a new code, and the current package keeps working meanwhile.
 
@@ -192,16 +174,15 @@ You only sign in again if the stored sign-in is revoked: the account's password 
 
 ## Software at first logon
 
-A freshly installed Windows reaches the sign-in screen with only its inbox drivers and none of the runtimes or software your apps need. The first-logon software stage closes that gap during the build, in this order: **drivers**, then **runtimes**, then **your software**. Everything is installed for all users. All settings are off and the software list is empty by default, so a stock container changes nothing.
+A freshly installed Windows reaches the sign-in screen with only its inbox drivers and none of the runtimes or software your apps need. The first-logon software stage closes that gap during the build, in this order: **drivers**, then **runtimes**, then **your software**. Everything is installed for all users. By default it installs Windows Update drivers, the manufacturer's business update tool and the supported runtimes; your software list starts empty.
 
 ### Drivers
 
-Audio, cameras (and so Windows Hello), graphics, and sometimes touchpad or newer Wi-Fi otherwise arrive later, once Windows Update or your management tools catch up.
+Audio, cameras (and so Windows Hello), graphics, and sometimes touchpad or newer Wi-Fi otherwise arrive later, once Windows Update or your management tools catch up. Every driver Windows Update offers for the device (any brand) is always installed first; the settings below build on it.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `WINDOWS_UPDATE_DRIVERS` | `false` | `true`: install every driver Windows Update offers for the device (any brand). This is the baseline the tools below build on |
-| `OEM_DRIVERS` | `false` | `business` (or `true`): the manufacturer's **business update tool** where the model supports it, run unattended for drivers, BIOS and firmware. Where none applies, the model's **OEM driver pack** if one exists. `all`: as `business`, plus the manufacturer's **consumer tool** on models no business tool supports |
+| `OEM_DRIVERS` | `business` | `business`: the manufacturer's **business update tool** where the model supports it, run unattended for drivers, BIOS and firmware. Where none applies, the model's **OEM driver pack** if one exists. `all`: as `business`, plus the manufacturer's **consumer tool** on models no business tool supports. `none`: neither |
 | `CHIP_DRIVERS` | `false` | `true`: install the chip makers' driver tools for the hardware found: **Intel Driver & Support Assistant**, **NVIDIA App**, **AMD Software** |
 
 **Order on each device:**
@@ -236,7 +217,7 @@ The foundation most software expects, so its installers don't stop to fetch prer
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `RUNTIMES` | `false` | `supported`: runtimes their makers still support. `all` (or `true`): also the out-of-support ones older software may need |
+| `RUNTIMES` | `supported` | `supported`: runtimes their makers still support. `all`: also older runtimes that older software may need. `none`: no runtimes |
 
 | | `supported` | added by `all` |
 |---|---|---|
@@ -244,12 +225,13 @@ The foundation most software expects, so its installers don't stop to fetch prer
 | .NET | every release Microsoft still supports (today 10 and 11): Desktop Runtime x64 and x86, ASP.NET Core Runtime | every retired release back to 3.1 |
 | .NET Framework | 3.5 (includes 2.0 and 3.0; 4.8.1 is built into Windows 11) | |
 | Java | Eclipse Temurin JRE for every LTS release Adoptium ships (today 8, 11, 17, 21, 25) | |
-| Other | Visual Studio Tools for Office runtime | DirectX 9 End-User Runtime (June 2010) |
+| Other | | DirectX 9 End-User Runtime (June 2010), Visual Studio Tools for Office runtime |
 
+- **Side by side.** Everything `all` adds installs next to the newer runtimes and replaces none of them: each Visual C++ year, each .NET release and DirectX 9 are separate runtimes, and the Visual Studio Tools for Office runtime is only used by Office add-ins built on it.
 - **Never stale.** The .NET releases come from Microsoft's own release catalog and the Java releases from Adoptium's, both read at build time. So a new .NET or Java LTS is picked up, and a retired .NET moves from `supported` to `all`, without a container update.
 - **Sources.** winget first. The fallbacks are Microsoft's version-agnostic links (Visual C++), Microsoft's .NET catalog links (SHA-512 checked; also the only source for the x86 Desktop Runtime) and Adoptium's latest-installer link (Java). .NET Framework 3.5 is a Windows feature whose files come from Windows Update.
 - **Java on the PATH.** Each Temurin JRE installs side by side; the log shows which `java` the PATH finds.
-- **Out of support means unpatched.** `all` installs runtimes that get no more security fixes. Use it when your software needs them, and patch what you install either way (NinjaOne, Intune or similar). The JREs and .NET also need ongoing updates.
+- **Out of support means unpatched.** Most of what `all` adds gets no more security fixes. Use it when your software needs them, and patch what you install either way (NinjaOne, Intune or similar). The JREs and .NET also need ongoing updates.
 
 ### Your software
 
@@ -275,33 +257,42 @@ office:Configuration.xml                       # Microsoft 365 Apps / Office (se
 ### How the stage works
 
 - **Where it runs.** The container serves `wimguardium-software.ps1`, its catalog and your software folder with the install (they land in `C:\Windows\Setup\Scripts` and `C:\Windows\Setup\Software`). It also inserts a call to the script as the **first** of the served answer file's FirstLogon commands. So it finishes before your own first-logon steps, such as enrollment and the final restart. Your file is never changed.
-- **Requirements.** An answer file with FirstLogon commands. Schneegans files have them, and with auto-logon they run unattended.
+- **Requirements.** An answer file with FirstLogon commands. Schneegans files have them, and with auto-logon they run unattended. Without them the stage doesn't run.
 - **Never fails a build, never restarts mid-way.** Every step logs and moves on. Updates that need a restart (BIOS, firmware) finish at the build's own final restart. Without internet only the installers in your software folder run.
 - **Time.** Installing the OSD module takes about 3 minutes, and the Windows Update sweep about 5–20. Vendor tools add roughly 10–30 more, including BIOS. `RUNTIMES=all` adds about 50 installs and, in testing, about 1 h 40 min (the DirectX web setup alone about 25 min, .NET Framework 3.5 about 15); `supported` is much shorter.
-- **Always the latest.** Everything is downloaded on the device at build time, so a change in any of it reaches your builds untested, as with the other auto-updates.
+- **Always the latest.** Everything is downloaded on the device at build time, so a change in any of it reaches your builds untested.
 
 **Tested so far** (in a VM, every setting on): the firmware install block, Windows Update, the unknown-make path, a winget install for all users (Intel Driver & Support Assistant) and a Store app provisioned for all users (Samsung Update), every runtime in `RUNTIMES=all` (Visual C++ 2005 to 2015+, .NET Framework 3.5, VSTO, DirectX, .NET 3.1 to 11 including 32-bit and ASP.NET Core, Java 8 to 25), and each kind of software-list entry (winget, Store, a signed MSI link, a dropped NSIS EXE, an Office configuration file). The Dell, HP and Lenovo paths, the other consumer and chip tools, and the vendor-page download (AMD) still need real hardware; this section will say so as each one is confirmed.
 
 Log: `C:\ProgramData\Build\Software.log` on the built device (Dell Command Update also writes `DellCommandUpdate.log` there, and each MSI a `msi-<name>.log`). Progress also shows in the console window during the auto-logon.
 
-## Block software installs from firmware
+## Software installs from firmware
 
-Many motherboards and some laptops carry a program in their firmware that Windows runs at every boot: the *Windows Platform Binary Table* (WPBT). Vendors use it to install their utilities on a clean install, for example ASUS Armoury Crate, plus MSI and Gigabyte tools.
+Many motherboards and some laptops carry a program in their firmware that Windows runs at every boot: the *Windows Platform Binary Table* (WPBT). Vendors use it to install their utilities on a clean install, for example ASUS Armoury Crate, plus MSI and Gigabyte tools. WIMguardium blocks it, so only what you (or the software stage) install arrives.
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `BLOCK_FIRMWARE_INSTALLERS` | `false` | `true`: Windows ignores the firmware's program, so only what you (or the software stage) install arrives |
+- **How.** The served answer file's `pe.cmd` gets two more lines before its final reboot. They set Windows' own switch for this, `DisableWpbtExecution`, in the new installation's registry. It's written offline, so it's in place before Windows first boots. The software stage's log confirms it (*Software installs from firmware (WPBT): blocked*).
+- **Requirements.** An answer file that installs through `pe.cmd` (Schneegans generator). Installs through Windows Setup aren't changed.
+- **Absolute (Computrace).** The same mechanism carries the persistence agent of anti-theft products such as Absolute. Windows won't run it on devices built here, so on fleets that rely on Absolute, install its agent another way (for example through Intune or your RMM).
 
-- **How.** The served answer file's `pe.cmd` gets two more lines before its final reboot. They set Windows' own switch for this, `DisableWpbtExecution`, in the new installation's registry. It's written offline, so it's in place before Windows first boots.
-- **Requirements.** An answer file that installs through `pe.cmd` (Schneegans generator).
-- **Side effect.** The same mechanism carries the persistence agent of anti-theft products such as **Absolute (Computrace)**. With this on, Windows won't run it, so leave it off on fleets that rely on Absolute.
+## Updates
+
+The container is a thin **orchestrator**: the image holds scripts and standard Ubuntu packages, and no Windows media. Anything that changes with Windows releases (the ISO, Intel drivers, the answer file, the enrollment token) is fetched or renewed by the container itself. The image on `ghcr.io` is rebuilt weekly with current Ubuntu packages; update it the usual Unraid way (Docker tab "apply update", the Auto Update plugin, or Appdata Backup).
+
+`AUTO_UPDATE_SCHEDULE` controls when the container checks for a newer Windows ISO, Intel drivers, answer file and enrollment token:
+
+| Value | Behavior |
+|---|---|
+| *(empty, default)* | Check once at container start. Ideal if the container restarts nightly (e.g. Appdata Backup) |
+| `0030` (an `HHMM` time) | Check at start **and** daily at that local time (here 12:30 AM). For containers that stay up for weeks |
+
+Every check is a no-op when nothing is newer, so it's safe to run often. Whatever is newer reaches your next builds as soon as it's fetched.
 
 ## Security
 
 - The share is **read-only**, for one user (`pxe`) with a random password generated on first start (`/config/.smb-password`). WinPE carries that password, so **any device that can network-boot from the container can read the share**: the answer file (with your local admin password) and the enrollment package. That's the same exposure as any network install server. Keep the container on a build network, and remember the enrollment token's 90-day life.
 - The share answers only the container's own subnet (the one proxy DHCP reaches), speaks SMB 3 only and requires signing; no guest or anonymous access.
 - Nothing is served beyond the install: no web UI, no other shares.
-- **Least privilege inside the container.** Only a small supervisor and Samba (which switches to the share's user per connection) run as root. Everything that downloads, unpacks or writes `/config` runs as `nobody:users` (99:100, Unraid's usual owner for appdata), and so does the log watcher. The proxy DHCP responder and dnsmasq bind their ports and then run as `nobody`. On first start the container gives existing `/config` files to 99:100.
+- **Least privilege inside the container.** Only a small supervisor and Samba (which switches to the share's user per connection) run as root. Everything that downloads, unpacks or writes `/config` runs as `nobody:users` (99:100, Unraid's usual owner for appdata), and so does the log watcher. The proxy DHCP responder and dnsmasq bind their ports and then run as `nobody`. On start the container gives `/config` files to 99:100.
 
 ## Volumes
 
@@ -313,13 +304,13 @@ Many motherboards and some laptops carry a program in their firmware that Window
 | `/config/provisioning` | Enrollment-package state (secret) |
 | `/config/boot-fallback` | Devices given the fallback boot manager automatically |
 | `/config/serve` | What is served (rebuilt as needed): `tftp/`, the `share/`, and the service settings |
-| `/iso` | The Windows ISO |
+| `/iso` | The Windows ISO: the built `Windows11.iso`, or your own |
 
 ## Troubleshooting
 
 - **The device doesn't network-boot.** Is the container on the same network segment? With `PXE_LOG=full` the log shows every proxy DHCP answer and TFTP transfer; no `[proxydhcp]` line at all means the device's broadcasts don't reach the container. Only 64-bit UEFI devices are answered; others are logged once (*not a 64-bit UEFI device (legacy BIOS)*).
 - **"Access Denied" or the device skips network boot:** see [Boot managers and Secure Boot certificates](#boot-managers-and-secure-boot-certificates).
-- **"Could not reach the install share"** in WinPE: WinPE has no driver for the network adapter (common with USB and dock adapters). See [USB / dock network adapters](#usb--dock-network-adapters).
+- **"Could not reach the install share"** in WinPE: WinPE has no driver for the network adapter (common with USB and dock adapters). See [Extra WinPE drivers](#extra-winpe-drivers).
 - **The install itself:** `X:\Windows\Panther` in WinPE; on the built device, `C:\Windows\Panther\setupact.log` and the logs in `C:\ProgramData\Build`.
 
 ## Building it yourself

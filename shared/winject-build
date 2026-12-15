@@ -4,7 +4,7 @@
 # download CDN, extract it entirely in userspace, and merge it with your own injection
 # content (enroll.ppkg, $OEM$, extra drivers) into one archive.
 #
-# BETA / best-effort: it relies on Intel's undocumented download-redirect behaviour and
+# It relies on Intel's undocumented download-redirect behaviour and
 # on the internal packing of SetupRST.exe. Either can change at any Intel release. It
 # produces *stock* Intel driver files (unmodified) plus whatever you put in --src.
 #

@@ -20,8 +20,7 @@
 # Nothing on the ISO is changed: files are copied out of it, and WinPE is a copy.
 #
 # Environment: SERVER_IP (else the container's address), AUTO_INSTALL (menu|auto),
-# BOOT_MANAGER (2023|2011), FALLBACK_BOOT_MACS, BLOCK_FIRMWARE_INSTALLERS and the software
-# stage settings (read through wimguardium-software-args).
+# BOOT_MANAGER (2023|2011), FALLBACK_BOOT_MACS and the software stage settings (read through wimguardium-software-args).
 #
 # Exit: 0 served content is current; 3 nothing to serve yet (no ISO); 1 error (the
 # previous content stays in place).
@@ -65,16 +64,16 @@ net_of() {  # net_of IP PREFIX -> network address
 SUBNET="$(net_of "$SERVER_IP" "$PREFIX")/$PREFIX"
 
 # ---------------------------------------------------------------- the ISO
+# Yours (any ISO the builder did not make: it leaves a .built record beside its own) wins
+# over the built one.
 iso=""
-if [ -f "$ISO_DIR/Windows11.iso" ]; then iso="$ISO_DIR/Windows11.iso"
-else
-  mapfile -t isos < <(find "$ISO_DIR" -maxdepth 1 -type f -iname '*.iso' 2>/dev/null | sort)
-  case ${#isos[@]} in
-    0) log "no Windows ISO in the ISO folder yet; nothing to serve"; exit 3 ;;
-    1) iso="${isos[0]}" ;;
-    *) log "several ISOs in the ISO folder and none named Windows11.iso; rename the one to serve"; exit 3 ;;
-  esac
-fi
+mapfile -t isos < <(find "$ISO_DIR" -maxdepth 1 -type f -iname '*.iso' 2>/dev/null | sort | while read -r f; do [ -f "$f.built" ] || echo "$f"; done)
+case ${#isos[@]} in
+  0) [ -f "$ISO_DIR/Windows11.iso" ] && iso="$ISO_DIR/Windows11.iso" ;;
+  1) iso="${isos[0]}" ;;
+  *) log "several of your ISOs in the ISO folder; keep only the one to serve"; exit 3 ;;
+esac
+[ -n "$iso" ] || { log "no Windows ISO in the ISO folder yet; nothing to serve"; exit 3; }
 # The stamp also names the layout of base/, so an image update that changes it extracts again.
 iso_stamp="layout2 $(stat -c '%n %s %Y' "$iso")"
 
@@ -209,10 +208,9 @@ else
 fi
 served="$WORK/autounattend.xml"
 if [ -n "$answer" ]; then
-  opts=()
-  v="${BLOCK_FIRMWARE_INSTALLERS:-false}"; [ "${v,,}" = true ] && opts+=(--block-wpbt)
+  opts=(--block-wpbt)
   if [ -f "$STAGE_SRC/\$OEM\$/\$\$/Setup/Scripts/wimguardium-software.ps1" ]; then
-    cmd=$(wimguardium-software-args --command 2>/dev/null); [ -n "$cmd" ] && opts+=(--first-logon "$cmd")
+    opts+=(--first-logon "$(wimguardium-software-args --command 2>/dev/null)")
   fi
   rc=0; res=$(answerfile-build "${opts[@]}" "$answer" "$served") || rc=$?
   case $rc in

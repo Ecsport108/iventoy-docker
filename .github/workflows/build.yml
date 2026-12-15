@@ -59,7 +59,7 @@ jobs:
             git push
           fi
 
-  # Beta builder canary. A full Windows ISO build is ~9 GB and too heavy for a
+  # Builder canary. A full Windows ISO build is ~9 GB and too heavy for a
   # hosted runner, so this exercises the fragile parts cheaply (dry-run downloads
   # nothing): the pinned MS root, the live Windows Update catalog resolve, and the
   # Intel driver-page resolve. Monitoring only -- it does not gate the image.
@@ -88,25 +88,25 @@ jobs:
         run: |
           set -euo pipefail
           bash shared/winiso-build \
-            --target latest --out "$RUNNER_TEMP/out" --work "$RUNNER_TEMP/work" \
+            --out "$RUNNER_TEMP/out" --work "$RUNNER_TEMP/work" \
             --ms-root shared/ms-root-2011.pem --dry-run 2>&1 | tee "$RUNNER_TEMP/dry.log"
           grep -q "endpoint verified via Microsoft Root CA 2011" "$RUNNER_TEMP/dry.log" \
             || { echo "::error::dynamic catalog not verified (fell back to the static fwlink?)"; exit 1; }
           grep -q "dry-run: would build" "$RUNNER_TEMP/dry.log" \
             || { echo "::error::builder did not resolve a Windows 11 build to make"; exit 1; }
-          grep -q "edition: Professional" "$RUNNER_TEMP/dry.log" \
-            || { echo "::error::default edition is not Pro"; exit 1; }
+          grep -q "media: consumer (CLIENTCONSUMER_RET)" "$RUNNER_TEMP/dry.log" \
+            || { echo "::error::default media is not consumer"; exit 1; }
 
-      - name: Dry-run the Enterprise (business ESD) resolve and edition parsing
+      - name: Dry-run the business (Enterprise) media resolve
         run: |
           set -euo pipefail
           bash shared/winiso-build \
-            --target latest --out "$RUNNER_TEMP/out" --work "$RUNNER_TEMP/work" \
-            --ms-root shared/ms-root-2011.pem --edition Enterprise --dry-run 2>&1 | tee "$RUNNER_TEMP/ent.log"
-          grep -q "CLIENTBUSINESS_VOL" "$RUNNER_TEMP/ent.log" \
-            || { echo "::error::Enterprise did not resolve to the business ESD"; exit 1; }
-          rc=0; bash shared/winiso-build --target latest --out "$RUNNER_TEMP/out" --edition "Pro Ultimate" --dry-run || rc=$?
-          [ "$rc" -eq 2 ] || { echo "::error::an unknown edition was not rejected (rc=$rc)"; exit 1; }
+            --out "$RUNNER_TEMP/out" --work "$RUNNER_TEMP/work" \
+            --ms-root shared/ms-root-2011.pem --media business --dry-run 2>&1 | tee "$RUNNER_TEMP/ent.log"
+          grep -q "dry-run: would build" "$RUNNER_TEMP/ent.log" \
+            || { echo "::error::no business media in the catalog"; exit 1; }
+          rc=0; bash shared/winiso-build --out "$RUNNER_TEMP/out" --media retail --dry-run || rc=$?
+          [ "$rc" -eq 2 ] || { echo "::error::an unknown media type was not rejected (rc=$rc)"; exit 1; }
 
       - name: Dry-run the Intel driver resolve
         run: |
@@ -116,8 +116,8 @@ jobs:
           grep -q "driver page 849936 -> bucket" "$RUNNER_TEMP/inj.log" \
             || { echo "::error::Intel driver page 849936 did not resolve to a download bucket (Intel changed their CDN?)"; exit 1; }
 
-  # Shared scripts: syntax of every shell script, the served answer-file copy (pe.cmd
-  # guard, firmware-installer block, first-logon command) against a synthetic
+  # Shared scripts: syntax of every shell script, the served answer-file copy
+  # (firmware-installer block, first-logon command) against a synthetic
   # Schneegans-like answer file, and wimguardium's proxy DHCP exchange between two network
   # namespaces. Monitoring only -- it does not gate the image.
   shared-scripts:

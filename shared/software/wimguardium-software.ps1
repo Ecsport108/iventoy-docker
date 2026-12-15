@@ -7,7 +7,7 @@ ahead of the answer file's own first-logon script, so it finishes before enrollm
 the final restart). It never fails the build and never restarts the machine: every step
 logs and moves on. Everything is installed for all users.
 
-  -WindowsUpdate      1. every applicable driver Windows Update offers (the baseline)
+  (always)            1. every applicable driver Windows Update offers (the baseline)
   -Oem business       2. the OEM's business update tool where the model supports it, run
                          unattended: Dell Command Update, HP Image Assistant, Lenovo updates
                          (LSUClient, plus Lenovo System Update on Think models); otherwise the
@@ -15,13 +15,16 @@ logs and moves on. Everything is installed for all users.
   -Oem all            3. as business, plus the OEM's consumer tool (wimguardium-software.json) where
                          no business tool supports the model. Most consumer tools cannot run
                          updates unattended, so they are installed for the user to run.
+  -Oem none              no OEM tools or driver packs
   -Chip               4. the chip vendors' driver tools (Intel, NVIDIA, AMD; wimguardium-software.json)
   -Runtimes supported 5. runtimes still supported by their makers: Visual C++ 2015 and later,
                          every supported .NET (Desktop x64 + x86, ASP.NET Core), .NET Framework
-                         3.5, VSTO, and every Java LTS Eclipse Temurin ships (JRE)
-  -Runtimes all          as supported, plus out-of-support runtimes old software may still
-                         need: Visual C++ 2005-2013, .NET 3.1 to the newest out-of-support
-                         release, DirectX 9 (June 2010). These get no more security fixes.
+                         3.5, and every Java LTS Eclipse Temurin ships (JRE)
+  -Runtimes all          as supported, plus runtimes old software may still need, each one
+                         side by side with the newer ones: Visual C++ 2005-2013, retired .NET
+                         releases back to 3.1, DirectX 9 (June 2010), the Visual Studio Tools
+                         for Office runtime. Most get no more security fixes.
+  -Runtimes none         no runtimes
   -Software           6. your software: C:\Windows\Setup\Software\software.txt (winget, Store
                          and download lines) and any installers dropped next to it
   -Include NAME       install these wimguardium-software.json entries whatever the hardware (testing)
@@ -36,10 +39,9 @@ Log: C:\ProgramData\Build\Software.log
 #>
 [CmdletBinding()]
 param(
-    [switch]$WindowsUpdate,
-    [ValidateSet('', 'business', 'all')][string]$Oem = '',
+    [ValidateSet('none', 'business', 'all')][string]$Oem = 'business',
     [switch]$Chip,
-    [ValidateSet('', 'supported', 'all')][string]$Runtimes = '',
+    [ValidateSet('none', 'supported', 'all')][string]$Runtimes = 'supported',
     [switch]$Software,
     [string[]]$Include = @()
 )
@@ -458,7 +460,7 @@ function Install-Runtimes([string]$Level) {
     $all = $Level -eq 'all'
     $arm = $env:PROCESSOR_ARCHITECTURE -eq 'ARM64'
     Step "Runtimes: $(if ($all) { 'supported and out-of-support' } else { 'supported only' })"
-    # Fixed entries (Visual C++, .NET Framework 3.5, VSTO, DirectX) from wimguardium-software.json
+    # Fixed entries (Visual C++, .NET Framework 3.5, DirectX, VSTO) from wimguardium-software.json
     foreach ($t in @($tools.runtimes | Where-Object { ($all -or $_.level -ne 'all') -and ($arm -or -not $_.arm64) })) { [void](Install-Tool $t) }
     Install-DotNet $all
     Install-Java
@@ -665,7 +667,7 @@ Step 'Software stage (WIMguardium)'
 Step "Device: $Make | $($cs.Model) | $($csp.Version) | board $($board.Manufacturer) $($board.Product) | $(if ($isLaptop) { 'laptop' } else { 'desktop' })"
 $wpbt = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name DisableWpbtExecution -ErrorAction SilentlyContinue).DisableWpbtExecution
 Step "Software installs from firmware (WPBT): $(if ($wpbt -eq 1) { 'blocked' } else { 'allowed' })"
-Step "Settings:$(if ($WindowsUpdate) { ' Windows Update' })$(if ($Oem) { " OEM=$Oem" })$(if ($Chip) { ' chip vendors' })$(if ($Runtimes) { " runtimes=$Runtimes" })$(if ($Software) { ' your software' })$(if ($Include) { " include=$($Include -join ',')" })"
+Step "Settings: Windows Update OEM=$Oem$(if ($Chip) { ' chip vendors' }) runtimes=$Runtimes$(if ($Software) { ' your software' })$(if ($Include) { " include=$($Include -join ',')" })"
 
 $tools = $null
 try { $tools = Get-Content -Path (Join-Path $PSScriptRoot 'wimguardium-software.json') -Raw -ErrorAction Stop | ConvertFrom-Json }
@@ -692,25 +694,23 @@ try {
 }
 catch { Step "NuGet provider: $($_.Exception.Message)" }
 $osd = $false
-if ($WindowsUpdate -or $Oem) {
-    Step 'Driver work by the OSD module (OSDCloud), David Segura / Recast Software, GPL-3.0: https://github.com/OSDeploy/OSD'
-    try {
-        Invoke-Gallery 'OSD module' { Install-Module -Name OSD -Force -Scope AllUsers -AllowClobber -SkipPublisherCheck -ErrorAction Stop }
-        Import-Module -Name OSD -Force -ErrorAction Stop
-        Step "OSD module $((Get-Module OSD).Version) loaded"; $osd = $true
-    }
-    catch { Step "Could not install the OSD module ($($_.Exception.Message)); its steps are skipped" }
+Step 'Driver work by the OSD module (OSDCloud), David Segura / Recast Software, GPL-3.0: https://github.com/OSDeploy/OSD'
+try {
+    Invoke-Gallery 'OSD module' { Install-Module -Name OSD -Force -Scope AllUsers -AllowClobber -SkipPublisherCheck -ErrorAction Stop }
+    Import-Module -Name OSD -Force -ErrorAction Stop
+    Step "OSD module $((Get-Module OSD).Version) loaded"; $osd = $true
 }
+catch { Step "Could not install the OSD module ($($_.Exception.Message)); its steps are skipped" }
 
 # ---- 1. Windows Update: the baseline the vendor tools build on
-if ($WindowsUpdate -and $osd) {
+if ($osd) {
     try { Step 'Windows Update: searching for drivers'; Start-WindowsUpdateDriver | Out-Host }
     catch { Step "Windows Update driver step failed: $($_.Exception.Message)" }
 }
 
 # ---- 2. OEM business tools (each vendor's own support check first)
 $businessTool = $false     # a business update tool supports this model
-if ($Oem) {
+if ($Oem -ne 'none') {
     $updated = $false      # drivers came from a vendor tool or catalog
     try {
         switch -Regex ($Make) {
@@ -817,18 +817,16 @@ foreach ($n in $Include) {
 }
 
 # ---- 5. runtimes, the foundation your software builds on
-if ($Runtimes) { Install-Runtimes $Runtimes }
+if ($Runtimes -ne 'none') { Install-Runtimes $Runtimes }
 
 # ---- 6. your software
 if ($Software) { Install-YourSoftware }
 
 # ---- what is still without a working driver
-if ($WindowsUpdate -or $Oem -or $Chip) {
-    $problems = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'OK' }
-    if ($problems) {
-        Step "Devices still without a working driver: $(@($problems).Count)"
-        $problems | Format-Table -AutoSize Class, FriendlyName, Status, InstanceId | Out-Host
-    }
-    else { Step 'Every present device has a working driver' }
+$problems = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'OK' }
+if ($problems) {
+    Step "Devices still without a working driver: $(@($problems).Count)"
+    $problems | Format-Table -AutoSize Class, FriendlyName, Status, InstanceId | Out-Host
 }
+else { Step 'Every present device has a working driver' }
 Done

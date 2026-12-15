@@ -1,35 +1,28 @@
 #!/usr/bin/env bash
 # wimguardium-software-args -- print the switches for wimguardium-software.ps1 from the container's
-# settings (empty: the first-logon software stage is off). Shared by the entrypoint and the
-# answer-file step so both read the settings the same way.
+# settings. Shared by the entrypoint and the answer-file step so both read the settings the
+# same way. Windows Update drivers always run.
 #
-#   wimguardium-software-args             the switches, e.g. " -WindowsUpdate -Runtimes all"
+#   wimguardium-software-args             the switches, e.g. " -Oem business -Runtimes supported"
 #   wimguardium-software-args --command   the whole FirstLogon command line that runs the script
-#                                     with those switches (empty when the stage is off)
 #
-#   WINDOWS_UPDATE_DRIVERS  true             -> -WindowsUpdate
-#   OEM_DRIVERS             business|true    -> -Oem business     all -> -Oem all
-#   CHIP_DRIVERS            true             -> -Chip
-#   RUNTIMES                supported        -> -Runtimes supported   all|true -> -Runtimes all
-#   /config/software        software.txt lines or installer files -> -Software
+#   OEM_DRIVERS    none | business (default) | all   -> -Oem ...
+#   RUNTIMES       none | supported (default) | all  -> -Runtimes ...
+#   CHIP_DRIVERS   true                              -> -Chip
+#   /config/software   software.txt lines or installer files -> -Software
 set -u
 SOFTWARE_DIR="${SOFTWARE_DIR:-/config/software}"
 lc(){ local v="${1:-}"; v="${v,,}"; printf '%s' "${v//[[:space:]]/}"; }
-a=""
-[ "$(lc "${WINDOWS_UPDATE_DRIVERS:-false}")" = true ] && a+=" -WindowsUpdate"
-case "$(lc "${OEM_DRIVERS:-false}")" in
-  business|true) a+=" -Oem business" ;;
-  all)           a+=" -Oem all" ;;
-  false|"")      ;;
-  *)             echo "[wimguardium-software-args] OEM_DRIVERS='${OEM_DRIVERS}' is not false, business or all; ignoring it" >&2 ;;
-esac
+pick(){ # name value default allowed...
+  local name="$1" raw="$2" def="$3" v; v="$(lc "$2")"; shift 3
+  [ -z "$v" ] && { printf '%s' "$def"; return; }
+  for x in "$@"; do [ "$v" = "$x" ] && { printf '%s' "$v"; return; }; done
+  echo "[wimguardium-software-args] $name='$raw' is not one of: $*; using $def" >&2
+  printf '%s' "$def"
+}
+a=" -Oem $(pick OEM_DRIVERS "${OEM_DRIVERS:-}" business none business all)"
+a+=" -Runtimes $(pick RUNTIMES "${RUNTIMES:-}" supported none supported all)"
 [ "$(lc "${CHIP_DRIVERS:-false}")" = true ] && a+=" -Chip"
-case "$(lc "${RUNTIMES:-false}")" in
-  supported) a+=" -Runtimes supported" ;;
-  all|true)  a+=" -Runtimes all" ;;
-  false|"")  ;;
-  *)         echo "[wimguardium-software-args] RUNTIMES='${RUNTIMES}' is not false, supported or all; ignoring it" >&2 ;;
-esac
 # Your software: a software.txt with at least one line that isn't blank or a comment, or
 # an installer or Office configuration file dropped in the folder.
 if grep -qsvE '^[[:space:]]*(#|$)' "$SOFTWARE_DIR/software.txt" \
@@ -38,14 +31,14 @@ if grep -qsvE '^[[:space:]]*(#|$)' "$SOFTWARE_DIR/software.txt" \
   a+=" -Software"
 fi
 # Testing: install these wimguardium-software.json entries (comma-separated names) whatever the
-# hardware. Only with the stage otherwise on.
-if [ -n "$a" ] && [ -n "${DRIVERS_INCLUDE:-}" ]; then
+# hardware.
+if [ -n "${DRIVERS_INCLUDE:-}" ]; then
   inc="${DRIVERS_INCLUDE//\"/}"
   a+=" -Include \"$inc\""
 fi
 if [ "${1:-}" = --command ]; then
   # The script lands in C:\Windows\Setup\Scripts through the injection archive ($OEM$).
-  [ -n "$a" ] && printf 'powershell.exe -WindowStyle "Normal" -ExecutionPolicy "Bypass" -NoProfile -File "C:\\Windows\\Setup\\Scripts\\wimguardium-software.ps1"%s' "$a"
+  printf 'powershell.exe -WindowStyle "Normal" -ExecutionPolicy "Bypass" -NoProfile -File "C:\\Windows\\Setup\\Scripts\\wimguardium-software.ps1"%s' "$a"
   exit 0
 fi
 printf '%s' "$a"

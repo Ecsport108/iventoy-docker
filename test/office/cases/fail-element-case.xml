@@ -1,0 +1,5 @@
+<Configuration>
+  <add OfficeClientEdition="64" Channel="Current">
+    <product ID="O365BusinessRetail"><language ID="en-us" /></product>
+  </add>
+</Configuration>

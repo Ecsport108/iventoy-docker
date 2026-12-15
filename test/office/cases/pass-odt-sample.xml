@@ -1,0 +1,11 @@
+<!-- Same shape as the sample in Microsoft's Office Deployment Tool package -->
+<Configuration>
+  <Add OfficeClientEdition="64" Channel="Current">
+    <Product ID="O365ProPlusRetail">
+      <Language ID="en-us" />
+    </Product>
+    <Product ID="VisioProRetail">
+      <Language ID="en-us" />
+    </Product>
+  </Add>
+</Configuration>

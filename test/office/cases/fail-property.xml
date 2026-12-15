@@ -1,0 +1,6 @@
+<Configuration>
+  <Add OfficeClientEdition="64" Channel="Current">
+    <Product ID="O365BusinessRetail"><Language ID="en-us" /></Product>
+  </Add>
+  <Property Name="SharedComputerLicencing" Value="1" />
+</Configuration>

@@ -464,22 +464,62 @@ function Install-File([string]$Path, [string]$Switches, [bool]$Signed) {
         default { Step "  $name is not an installer this stage runs (msi, exe, msix, appx, Office configuration xml)"; return $false }
     }
 }
-# Microsoft 365 Apps / Office: a configuration file made with Microsoft's Office Customization
-# Tool (config.office.com), run by the Office Deployment Tool's setup.exe, downloaded every
-# build from Microsoft's Office CDN (always the current one) and checked to be signed by
-# Microsoft. The file is used unchanged; Office itself comes from wherever it says (by
-# default Microsoft's CDN).
+# Microsoft 365 Apps / Office: a configuration file (Office Deployment Tool XML, from Microsoft's
+# Office Customization Tool at config.office.com or written by hand), run by the Office
+# Deployment Tool's setup.exe, downloaded every build from Microsoft's Office CDN (always the
+# current one) and checked to be signed by Microsoft. The file is used unchanged once it passes
+# the "office" rules in iventoy-software.json (the same ones office-config-check reports in the
+# container log); Office itself comes from wherever it says (by default Microsoft's CDN).
 $OfficeSetupUrl = 'https://officecdn.microsoft.com/pr/wsus/setup.exe'
+function Read-XmlFile([string]$Path) { $d = New-Object System.Xml.XmlDocument; $d.Load($Path); return $d }
+# An Office configuration file: root element <Configuration> (or broken XML that looks like one,
+# so it is reported rather than passed over).
 function Test-OfficeXml([string]$Path) {
-    try {
-        $x = [xml](Get-Content -LiteralPath $Path -Raw -ErrorAction Stop)
-        return ($x.DocumentElement.LocalName -eq 'Configuration' -and $null -ne $x.DocumentElement.SelectSingleNode('Add/Product'))
+    try { return ((Read-XmlFile $Path).DocumentElement.get_Name() -ceq 'Configuration') }
+    catch { return ((Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue) -match '<Configuration') }
+}
+# What breaks the rules: unknown elements and attributes (names are case-sensitive, as in
+# Microsoft's reference), values outside the documented ones, no product to install.
+function Get-OfficeXmlProblems([string]$Path) {
+    try { $x = Read-XmlFile $Path } catch { return @("it is not valid XML ($($_.Exception.InnerException.Message))") }
+    $r = $tools.office
+    if (-not $r -or -not $r.elements) { return @('the Office rules in iventoy-software.json are not readable') }
+    $el = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+    foreach ($p in $r.elements.PSObject.Properties) { $el[$p.Name] = @($p.Value) }
+    $products = $r.products -join '|'
+    $props = '^(' + ($r.properties -join '|') + ')$'
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($e in $x.SelectNodes('//*')) {
+        $name = $e.get_Name(); $up = $e.get_ParentNode()
+        $parent = if ($up -is [System.Xml.XmlDocument]) { '' } else { $up.get_Name() }
+        $key = "$parent/$name"
+        if (-not $el.ContainsKey($key)) { $out.Add("unknown element <$name>$(if ($parent) { " in <$parent>" })"); continue }
+        if ($el[$key] -contains '*') { continue }
+        foreach ($a in $e.get_Attributes()) {
+            if ($el[$key] -cnotcontains $a.Name) { $out.Add("unknown attribute $($a.Name) on <$name>"); continue }
+            $vk = "$name@$($a.Name)"
+            if ($vk -ceq 'Property@Name') {
+                if ($a.Value -notmatch $props) { $out.Add("unknown Property Name=`"$($a.Value)`"") }
+                continue
+            }
+            $vals = $r.values.PSObject.Properties | Where-Object { $_.Name -ceq $vk } | Select-Object -First 1
+            if (-not $vals) { continue }
+            $re = '^(' + ((@($vals.Value) | ForEach-Object { if ($_ -eq '@product') { $products } elseif ($_ -eq '@language') { $r.language } else { $_ } }) -join '|') + ')$'
+            if ($a.Value -notmatch $re) { $out.Add("$name $($a.Name)=`"$($a.Value)`" is not a documented value") }
+        }
     }
-    catch { return $false }
+    if (-not $x.SelectSingleNode('/Configuration/Add/Product')) { $out.Add('installs nothing (no <Add> with a <Product>)') }
+    return $out.ToArray()
 }
 function Install-Office([string]$Path) {
     $name = Split-Path $Path -Leaf
-    if (-not (Test-OfficeXml $Path)) { Step "  $name is not an Office configuration file (from config.office.com: <Configuration> with <Add> and a <Product>)"; return $false }
+    if (-not (Test-OfficeXml $Path)) { Step "  $name is not an Office configuration file (root element <Configuration>)"; return $false }
+    $problems = @(Get-OfficeXmlProblems $Path)
+    if ($problems) {
+        foreach ($p in $problems) { Step "  $name`: $p" }
+        Step "  $name breaks the Office Deployment Tool's documented format (Microsoft's reference: aka.ms/ODT); not installed"
+        return $false
+    }
     if (-not $online) { Step '  skipped: no internet connection'; return $false }
     $dir = Join-Path $Work 'office'
     New-Item -Path $dir -ItemType Directory -Force | Out-Null

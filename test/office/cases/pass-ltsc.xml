@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Configuration>
+  <Add OfficeClientEdition="32" Channel="PerpetualVL2024" AllowCdnFallback="True">
+    <Product ID="ProPlus2024Volume" PIDKEY="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX">
+      <Language ID="en-us" />
+      <Language ID="fr-fr" />
+      <ExcludeApp ID="OneDrive" />
+    </Product>
+    <Product ID="VisioStd2024Volume">
+      <Language ID="MatchInstalled" TargetProduct="All" />
+    </Product>
+  </Add>
+  <Remove All="FALSE" />
+  <RemoveMSI><IgnoreProduct ID="PrjPro" /></RemoveMSI>
+  <Updates Enabled="true" Channel="PerpetualVL2024" TargetVersion="" />
+  <Logging Level="Standard" Path="%temp%" />
+  <Display Level="none" AcceptEULA="true" />
+</Configuration>

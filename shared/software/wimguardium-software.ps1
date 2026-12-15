@@ -602,8 +602,8 @@ function Install-YourSoftware {
     $named = @{}; $active = 0
     $lines = if (Test-Path $list) { @(Get-Content -Path $list) } else { @() }
     foreach ($raw in $lines) {
-        $line = $raw.Trim()
-        if (-not $line -or $line.StartsWith('#')) { continue }
+        $line = ($raw -replace '(^|\s)#.*$', '').Trim()   # comments: whole lines, or after a space
+        if (-not $line) { continue }
         $item = $line; $sw = $null
         $bar = $line.IndexOf('|')
         if ($bar -ge 0) { $item = $line.Substring(0, $bar).Trim(); $sw = $line.Substring($bar + 1).Trim() }

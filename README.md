@@ -235,7 +235,7 @@ The foundation most software expects, so its installers don't stop to fetch prer
 
 ### Your software
 
-The appdata folder's `software/` subfolder (`/config/software`) is where you add anything the stage doesn't cover. On first start the container creates `software.txt` there with commented examples. It installs nothing until you uncomment or add a line:
+The appdata folder's `software/` subfolder (`/config/software`) is where you add anything the stage doesn't cover. On first start the container creates `software.txt` there with commented examples. It installs nothing until you uncomment or add a line (a `#` at the start of a line or after a space begins a comment):
 
 ```
 winget:7zip.7zip                               # winget package: the current version every build

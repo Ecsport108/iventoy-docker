@@ -61,7 +61,8 @@ mkdir -p "$ISO_DIR" "$INJECT_SRC" "$AUTOINSTALL_DIR" "$SOFTWARE_DIR" "$SERVE" "$
 # A starting software.txt: every line commented out, so it installs nothing until edited.
 [ -e "$SOFTWARE_DIR/software.txt" ] || cat > "$SOFTWARE_DIR/software.txt" <<'EOF'
 # Your software, installed for all users at the first logon of every build (after drivers
-# and runtimes, before enrollment). One entry per line; lines starting with # are ignored.
+# and runtimes, before enrollment). One entry per line; a # at the start or after a space
+# begins a comment.
 # Delete the # in front of an example to use it.
 #
 # winget package (the current version every build; find IDs with "winget search <name>").

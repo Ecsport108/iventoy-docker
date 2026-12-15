@@ -106,6 +106,23 @@ function Save-Resumable([string]$Url, [string]$OutFile) {
     $now = (Get-Item -LiteralPath $OutFile).Length
     if ($total -ge 0 -and $now -ne $total) { throw "stopped at $now of $total bytes" }
 }
+# PowerShell Gallery calls have no time limit of their own, so one stalled request (seen in
+# testing) would hold the build forever. Each runs as a background job, stopped after $Minutes
+# and tried again, up to $Tries times; throws the last error when every try failed.
+function Invoke-Gallery([string]$What, [scriptblock]$Command, [object[]]$Arguments = @(), [int]$Minutes = 10, [int]$Tries = 3) {
+    $err = $null
+    for ($t = 1; $t -le $Tries; $t++) {
+        $job = Start-Job -ScriptBlock $Command -ArgumentList $Arguments
+        if (Wait-Job $job -Timeout ($Minutes * 60)) {
+            try { Receive-Job $job -ErrorAction Stop | Out-Null; Remove-Job $job -Force; return }
+            catch { $err = $_.Exception.Message }
+        }
+        else { Stop-Job $job; $err = "no answer within $Minutes minutes" }
+        Remove-Job $job -Force -ErrorAction SilentlyContinue
+        if ($t -lt $Tries) { Step "  $What`: $err; trying again ($($t + 1) of $Tries)" }
+    }
+    throw $err
+}
 # Authenticode: valid, and (when given) signed by the expected publisher.
 function Test-Signed([string]$File, [string]$Signer) {
     $s = Get-AuthenticodeSignature -FilePath $File
@@ -287,7 +304,7 @@ function Get-StorePackageFiles([string]$Id, [string]$Arch) {
     $list = @()
     try {
         if (-not (Get-Command Get-StoreURLS -ErrorAction SilentlyContinue)) {
-            Save-Script -Name Get-MSStoreInstaller -Path $Work -Repository PSGallery -Force -ErrorAction Stop
+            Invoke-Gallery 'Get-MSStoreInstaller' { param($p) Save-Script -Name Get-MSStoreInstaller -Path $p -Repository PSGallery -Force -ErrorAction Stop } $Work
             foreach ($fn in 'Get-CookieXML', 'Get-WUIDReqXML', 'Get-FE3FileXML', 'Get-StoreURLS') { [void](Import-FunctionFrom (Join-Path $Work 'Get-MSStoreInstaller.ps1') $fn) }
         }
         $list = @(Get-StoreURLS -ProductNumber $Id -Architecture $Arch | Where-Object { $_.FileName } | ForEach-Object { [pscustomobject]@{ FileName = $_.FileName; Urls = @($_.URLS) } })
@@ -670,7 +687,7 @@ if (-not $online) {
 # ---- PowerShell Gallery access, then the OSD module (latest release)
 try {
     if (-not (Get-PackageProvider -ListAvailable -Name NuGet -ErrorAction SilentlyContinue | Where-Object { $_.Version -ge [version]'2.8.5.201' })) {
-        Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope AllUsers | Out-Null
+        Invoke-Gallery 'NuGet provider' { Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope AllUsers -ErrorAction Stop }
     }
 }
 catch { Step "NuGet provider: $($_.Exception.Message)" }
@@ -678,7 +695,7 @@ $osd = $false
 if ($WindowsUpdate -or $Oem) {
     Step 'Driver work by the OSD module (OSDCloud), David Segura / Recast Software, GPL-3.0: https://github.com/OSDeploy/OSD'
     try {
-        Install-Module -Name OSD -Force -Scope AllUsers -AllowClobber -SkipPublisherCheck -ErrorAction Stop
+        Invoke-Gallery 'OSD module' { Install-Module -Name OSD -Force -Scope AllUsers -AllowClobber -SkipPublisherCheck -ErrorAction Stop }
         Import-Module -Name OSD -Force -ErrorAction Stop
         Step "OSD module $((Get-Module OSD).Version) loaded"; $osd = $true
     }
@@ -735,7 +752,7 @@ if ($Oem) {
                 if ($cat) {
                     Step "Lenovo: update catalog found for machine type $mt; updates by LSUClient (jantari, MIT): https://github.com/jantari/LSUClient"
                     try {
-                        Install-Module -Name LSUClient -Force -Scope AllUsers -SkipPublisherCheck -ErrorAction Stop
+                        Invoke-Gallery 'LSUClient module' { Install-Module -Name LSUClient -Force -Scope AllUsers -SkipPublisherCheck -ErrorAction Stop }
                         Import-Module -Name LSUClient -Force -ErrorAction Stop
                         $pkgDir = Join-Path $Work 'lenovo'
                         $u = @(Get-LSUpdate | Where-Object { $_.Installer.Unattended })

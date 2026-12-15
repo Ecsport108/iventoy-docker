@@ -157,6 +157,8 @@ stage_software() {
     for f in "$STAGE_SCRIPT" "$STAGE_TOOLS"; do
       cmp -s "$f" "$dir/$(basename "$f")" || cp -f "$f" "$dir/"
     done
+    # Nothing else (e.g. the stage's files under an earlier name).
+    find "$dir" -maxdepth 1 -type f ! -name "$(basename "$STAGE_SCRIPT")" ! -name "$(basename "$STAGE_TOOLS")" -delete
     # Your software folder: linked, and synced from there to the install share by wimguardium-stage.
     if [[ "$(wimguardium-software-args)" == *" -Software"* ]]; then
       [ -L "$sw" ] || { rm -rf "$sw"; ln -s "$SOFTWARE_DIR" "$sw"; }

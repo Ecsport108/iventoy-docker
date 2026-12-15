@@ -73,8 +73,8 @@ mkdir -p "$ISO_DIR" "$INJECT_SRC" "$AUTOINSTALL_DIR" "$SOFTWARE_DIR" "$SERVE" "$
 #winget:Adobe.Acrobat.Reader.64-bit
 #
 # Microsoft Store app, by product ID (the code at the end of its apps.microsoft.com link;
-# this one is Microsoft To Do):
-#store:9NBLGGH5R558
+# this one is Intune Company Portal):
+#store:9WZDNCRFJ3PZ
 #
 # Download link. Prefer a link that always serves the latest version. The file must carry a
 # valid digital signature. MSI installs silently by itself; for an EXE the silent switches are

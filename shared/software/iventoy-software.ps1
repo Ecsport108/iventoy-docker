@@ -84,6 +84,28 @@ function Get-File([string]$Url, [string]$OutFile, [string]$Referer) {
     if ($Referer) { $h['Referer'] = $Referer }
     Invoke-WebRequest -Uri $Url -OutFile $OutFile -Headers $h -UseBasicParsing -TimeoutSec 900 -ErrorAction Stop
 }
+# Download that continues a partial file (HTTP Range) instead of starting over. Throws when
+# the server refuses (e.g. 403 from an expired link) or the transfer stops short.
+function Save-Resumable([string]$Url, [string]$OutFile) {
+    $have = if (Test-Path -LiteralPath $OutFile) { (Get-Item -LiteralPath $OutFile).Length } else { [long]0 }
+    $rq = [Net.HttpWebRequest]::Create($Url)
+    $rq.UserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'; $rq.Timeout = 60000; $rq.ReadWriteTimeout = 120000
+    if ($have) { $rq.AddRange([long]$have) }
+    try { $rs = $rq.GetResponse() }
+    catch [Net.WebException] {
+        if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 416) { return }   # already complete
+        throw
+    }
+    try {
+        $append = $have -and [int]$rs.StatusCode -eq 206
+        $total = if ($append -and $rs.Headers['Content-Range'] -match '/(\d+)$') { [long]$Matches[1] } elseif ($rs.ContentLength -ge 0) { $rs.ContentLength } else { -1 }
+        $out = New-Object IO.FileStream($OutFile, $(if ($append) { [IO.FileMode]::Append } else { [IO.FileMode]::Create }), [IO.FileAccess]::Write)
+        try { $rs.GetResponseStream().CopyTo($out, 1MB) } finally { $out.Close() }
+    }
+    finally { $rs.Close() }
+    $now = (Get-Item -LiteralPath $OutFile).Length
+    if ($total -ge 0 -and $now -ne $total) { throw "stopped at $now of $total bytes" }
+}
 # Authenticode: valid, and (when given) signed by the expected publisher.
 function Test-Signed([string]$File, [string]$Signer) {
     $s = Get-AuthenticodeSignature -FilePath $File
@@ -211,17 +233,38 @@ function Install-StoreApp([string]$Id, [string]$Signer) {
     if ($main.Count -ne 1) { Step "  could not tell the app package from its frameworks ($($main.Count) candidates)"; return $false }
     foreach ($f in $files) {
         $path = Join-Path $Work $f.FileName
-        $got = $false
-        # Each file has two links: the package itself and a small metadata cabinet. App
-        # packages are zip files, so keep only a download that starts with "PK".
-        foreach ($u in $f.Urls) {
-            try {
-                Get-File $u $path
-                $fs = [IO.File]::OpenRead($path); $b = New-Object byte[] 2; [void]$fs.Read($b, 0, 2); $fs.Close()
-                if ($b[0] -eq 0x50 -and $b[1] -eq 0x4B) { $got = $true; break }
-            } catch { }
+        $got = $false; $why = 'no link answered'
+        # Store links are signed and expire, so a slow download can outlive its link (HTTP 403).
+        # Then ask the Store for fresh links to the same file and continue where it stopped.
+        for ($try = 1; $try -le 4 -and -not $got; $try++) {
+            if ($try -gt 1) {
+                Step "  $($f.FileName): download stopped ($why); fresh links from the Store, try $try of 4"
+                $fresh = @(Get-StorePackageFiles $Id $arch | Where-Object { $_.Name -eq $f.Name }) | Select-Object -First 1
+                if ($fresh) {
+                    # The Store can answer with another version between calls: start that file anew.
+                    if ($fresh.FileName -ne $f.FileName) {
+                        Step "  the Store now offers $($fresh.FileName) instead; downloading that"
+                        Get-ChildItem -Path "$path.*.part" -ErrorAction SilentlyContinue | Remove-Item -Force
+                        $f.FileName = $fresh.FileName; $f.Version = $fresh.Version
+                        $path = Join-Path $Work $f.FileName
+                    }
+                    $f.Urls = $fresh.Urls
+                }
+            }
+            # Each file has two links: the package itself and a small metadata cabinet. App
+            # packages are zip files, so keep the download that starts with "PK". Each link's
+            # partial download is kept apart (by host), so a resume never mixes the two.
+            foreach ($u in $f.Urls) {
+                $part = "$path.$(([uri]$u).Host).part"
+                try { Save-Resumable $u $part }
+                catch { $why = $_.Exception.Message; continue }
+                $fs = [IO.File]::OpenRead($part); $b = New-Object byte[] 2; [void]$fs.Read($b, 0, 2); $fs.Close()
+                if ($b[0] -eq 0x50 -and $b[1] -eq 0x4B) { Move-Item -LiteralPath $part -Destination $path -Force; $got = $true; break }
+                Remove-Item -LiteralPath $part -Force
+            }
         }
-        if (-not $got) { Step "  could not download $($f.FileName)"; return $false }
+        Get-ChildItem -Path "$path.*.part" -ErrorAction SilentlyContinue | Remove-Item -Force
+        if (-not $got) { Step "  could not download $($f.FileName) ($why)"; return $false }
         $f | Add-Member -NotePropertyName Path -NotePropertyValue $path -Force
     }
     try {
@@ -465,61 +508,21 @@ function Install-File([string]$Path, [string]$Switches, [bool]$Signed) {
     }
 }
 # Microsoft 365 Apps / Office: a configuration file (Office Deployment Tool XML, from Microsoft's
-# Office Customization Tool at config.office.com or written by hand), run by the Office
-# Deployment Tool's setup.exe, downloaded every build from Microsoft's Office CDN (always the
-# current one) and checked to be signed by Microsoft. The file is used unchanged once it passes
-# the "office" rules in iventoy-software.json (the same ones office-config-check reports in the
-# container log); Office itself comes from wherever it says (by default Microsoft's CDN).
+# Office Customization Tool at config.office.com or written by hand), used unchanged by the
+# Office Deployment Tool's setup.exe, downloaded every build from Microsoft's Office CDN
+# (always the current one) and checked to be signed by Microsoft. The tool itself judges the
+# file; when it fails, its exit code and logs are kept with the build log. Office comes from
+# wherever the file says (by default Microsoft's CDN).
 $OfficeSetupUrl = 'https://officecdn.microsoft.com/pr/wsus/setup.exe'
-function Read-XmlFile([string]$Path) { $d = New-Object System.Xml.XmlDocument; $d.Load($Path); return $d }
-# An Office configuration file: root element <Configuration> (or broken XML that looks like one,
-# so it is reported rather than passed over).
+# An Office configuration file: its root element is <Configuration> (or, if it isn't valid XML,
+# it contains one, so the tool reports the problem rather than the file being passed over).
 function Test-OfficeXml([string]$Path) {
-    try { return ((Read-XmlFile $Path).DocumentElement.get_Name() -ceq 'Configuration') }
+    try { $d = New-Object System.Xml.XmlDocument; $d.Load($Path); return ($d.DocumentElement.get_Name() -ceq 'Configuration') }
     catch { return ((Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue) -match '<Configuration') }
-}
-# What breaks the rules: unknown elements and attributes (names are case-sensitive, as in
-# Microsoft's reference), values outside the documented ones, no product to install.
-function Get-OfficeXmlProblems([string]$Path) {
-    try { $x = Read-XmlFile $Path } catch { return @("it is not valid XML ($($_.Exception.InnerException.Message))") }
-    $r = $tools.office
-    if (-not $r -or -not $r.elements) { return @('the Office rules in iventoy-software.json are not readable') }
-    $el = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
-    foreach ($p in $r.elements.PSObject.Properties) { $el[$p.Name] = @($p.Value) }
-    $products = $r.products -join '|'
-    $props = '^(' + ($r.properties -join '|') + ')$'
-    $out = New-Object System.Collections.Generic.List[string]
-    foreach ($e in $x.SelectNodes('//*')) {
-        $name = $e.get_Name(); $up = $e.get_ParentNode()
-        $parent = if ($up -is [System.Xml.XmlDocument]) { '' } else { $up.get_Name() }
-        $key = "$parent/$name"
-        if (-not $el.ContainsKey($key)) { $out.Add("unknown element <$name>$(if ($parent) { " in <$parent>" })"); continue }
-        if ($el[$key] -contains '*') { continue }
-        foreach ($a in $e.get_Attributes()) {
-            if ($el[$key] -cnotcontains $a.Name) { $out.Add("unknown attribute $($a.Name) on <$name>"); continue }
-            $vk = "$name@$($a.Name)"
-            if ($vk -ceq 'Property@Name') {
-                if ($a.Value -notmatch $props) { $out.Add("unknown Property Name=`"$($a.Value)`"") }
-                continue
-            }
-            $vals = $r.values.PSObject.Properties | Where-Object { $_.Name -ceq $vk } | Select-Object -First 1
-            if (-not $vals) { continue }
-            $re = '^(' + ((@($vals.Value) | ForEach-Object { if ($_ -eq '@product') { $products } elseif ($_ -eq '@language') { $r.language } else { $_ } }) -join '|') + ')$'
-            if ($a.Value -notmatch $re) { $out.Add("$name $($a.Name)=`"$($a.Value)`" is not a documented value") }
-        }
-    }
-    if (-not $x.SelectSingleNode('/Configuration/Add/Product')) { $out.Add('installs nothing (no <Add> with a <Product>)') }
-    return $out.ToArray()
 }
 function Install-Office([string]$Path) {
     $name = Split-Path $Path -Leaf
     if (-not (Test-OfficeXml $Path)) { Step "  $name is not an Office configuration file (root element <Configuration>)"; return $false }
-    $problems = @(Get-OfficeXmlProblems $Path)
-    if ($problems) {
-        foreach ($p in $problems) { Step "  $name`: $p" }
-        Step "  $name breaks the Office Deployment Tool's documented format (Microsoft's reference: aka.ms/ODT); not installed"
-        return $false
-    }
     if (-not $online) { Step '  skipped: no internet connection'; return $false }
     $dir = Join-Path $Work 'office'
     New-Item -Path $dir -ItemType Directory -Force | Out-Null
@@ -530,10 +533,23 @@ function Install-Office([string]$Path) {
     Step "  Office Deployment Tool $((Get-Item $setup).VersionInfo.FileVersion), signed by Microsoft"
     $xml = Join-Path $dir $name
     Copy-Item -LiteralPath $Path -Destination $xml -Force
+    $start = Get-Date
     $ok = Invoke-Installer $setup "/configure `"$xml`"" -Minutes 120
     $c2r = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration' -ErrorAction SilentlyContinue
     if ($c2r -and $c2r.VersionToReport) { Step "  Office $($c2r.VersionToReport) ($($c2r.Platform)): $($c2r.ProductReleaseIds)" }
-    elseif ($ok) { Step '  setup ended without an Office installation (its log is in C:\Windows\Temp)'; $ok = $false }
+    elseif ($ok) { Step '  setup ended without an Office installation'; $ok = $false }
+    if (-not $ok) {
+        # The tool's own logs (it writes them to the SYSTEM account's temp folder) say why.
+        $keep = Join-Path $LogDir 'Office'
+        $logs = @(Get-ChildItem -Path "$env:SystemRoot\Temp" -Filter '*.log' -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime -ge $start })
+        if ($logs) {
+            New-Item -Path $keep -ItemType Directory -Force | Out-Null
+            $logs | Copy-Item -Destination $keep -Force -ErrorAction SilentlyContinue
+            Step "  the Office Deployment Tool's logs are in $keep ($($logs.Count) file(s)); check the configuration file at config.office.com (Import)"
+        }
+        else { Step "  the Office Deployment Tool left no log; check the configuration file at config.office.com (Import)" }
+    }
     return $ok
 }
 # A download link: saved under the name the server gives (or the link's), checked, installed.

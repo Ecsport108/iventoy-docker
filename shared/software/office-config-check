@@ -1,72 +1,26 @@
 #!/usr/bin/env bash
-# office-config-check [FILE.xml ...] -- check the Office configuration files (Office Deployment
-# Tool XML, from config.office.com or written by hand) in the software folder against Microsoft's
-# documented elements, attributes and values, and describe each one. Read-only.
-# The rules are the "office" section of iventoy-software.json (OFFICE_RULES), the same ones
-# iventoy-software.ps1 applies on the device before Office setup runs: a file with an ERROR here
-# is not installed there. The Office Deployment Tool ignores names it doesn't know, so a
-# misspelt setting would otherwise install a different Office than the file asks for.
-# With no arguments: every .xml in $SOFTWARE_DIR (default /config/software) whose root element
-# is <Configuration>. Prints one line per finding, for the container log. Needs xmlstarlet, jq.
+# office-config-check [FILE.xml ...] -- describe the Office configuration files in the software
+# folder (made with Microsoft's Office Customization Tool, config.office.com) and warn about
+# settings that don't suit an unattended build. Read-only: the files are used as they are.
+# With no arguments: every .xml in $SOFTWARE_DIR (default /config/software).
+# Prints one line per finding, for the container log.
 SOFTWARE_DIR="${SOFTWARE_DIR:-/config/software}"
-OFFICE_RULES="${OFFICE_RULES:-/usr/local/share/iventoy-docker/iventoy-software.json}"
 if [ $# -eq 0 ]; then
   mapfile -t files < <(find "$SOFTWARE_DIR" -maxdepth 1 -type f -iname '*.xml' 2>/dev/null | sort)
   set -- "${files[@]}"
 fi
-[ $# -gt 0 ] || exit 0
-T=$'\t'
-declare -A EL VAL
-if ! jq -e '.office.elements' "$OFFICE_RULES" >/dev/null 2>&1; then
-  echo "ERROR: the Office rules ($OFFICE_RULES) are not readable; the build skips every Office file"
-  exit 0
-fi
-while IFS="$T" read -r k v; do EL[$k]=" $v "; done \
-  < <(jq -r '.office.elements | to_entries[] | "\(.key)\t\(.value | join(" "))"' "$OFFICE_RULES")
-while IFS="$T" read -r k v; do VAL[$k]=$v; done \
-  < <(jq -r '.office as $o | ($o.products | join("|")) as $p | $o.values | to_entries[]
-             | "\(.key)\t^(\(.value | map(if . == "@product" then $p elif . == "@language" then $o.language else . end) | join("|")))$"' "$OFFICE_RULES")
-PROPS=$(jq -r '"^(" + (.office.properties | join("|")) + ")$"' "$OFFICE_RULES")
-shopt -s nocasematch
 q() { xmlstarlet sel -t -v "$1" "$2" 2>/dev/null; }
-
-# check FILE: print one line per broken rule; no output = the file passes
-check() {
-  local kind key name parent attr value
-  while IFS="$T" read -r kind key attr value; do
-    name=${key##*/}; parent=${key%/*}
-    if [ "$kind" = E ]; then
-      [ -n "${EL[$key]+x}" ] || echo "unknown element <$name>${parent:+ in <$parent>}"
-      continue
-    fi
-    [ -n "${EL[$key]+x}" ] || continue                       # its element is already reported
-    [[ ${EL[$key]} == *" * "* ]] && continue
-    if [[ ${EL[$key]} != *" $attr "* ]]; then echo "unknown attribute $attr on <$name>"; continue; fi
-    if [ "$name@$attr" = Property@Name ]; then
-      [[ $value =~ $PROPS ]] || echo "unknown Property Name=\"$value\""
-    elif [ -n "${VAL[$name@$attr]+x}" ]; then
-      [[ $value =~ ${VAL[$name@$attr]} ]] || echo "$name $attr=\"$value\" is not a documented value"
-    fi
-  done < <(xmlstarlet sel -T -t -m '//*' -o "E$T" -v 'name(..)' -o / -v 'name()' -n \
-             -m '@*' -o "A$T" -v 'name(../..)' -o / -v 'name(..)' -o "$T" -v 'name()' -o "$T" -v . -n "$1" 2>/dev/null)
-  [ "$(q 'count(/Configuration/Add/Product)' "$1")" != 0 ] || echo "installs nothing (no <Add> with a <Product>)"
-}
-
-office=0
 for f in "$@"; do
   n=$(basename "$f")
   if ! xmlstarlet val -q -w "$f" >/dev/null 2>&1; then
-    grep -qsi '<Configuration' "$f" && echo "ERROR: $n is not valid XML; the build skips it"
+    grep -qsi '<Configuration' "$f" && echo "WARNING: $n is not valid XML; the Office Deployment Tool will refuse it (its logs end up in C:\\ProgramData\\Build\\Office)"
     continue
   fi
   [ "$(q 'name(/*)' "$f")" = Configuration ] || continue   # some other XML file: not an Office one
-  mapfile -t errs < <(check "$f")
-  if [ ${#errs[@]} -gt 0 ]; then
-    for e in "${errs[@]}"; do echo "ERROR: $n: $e"; done
-    echo "ERROR: $n breaks the Office Deployment Tool's documented format; the build skips it"
+  if [ "$(q 'count(/Configuration/Add/Product)' "$f")" = 0 ]; then
+    echo "WARNING: $n installs nothing (no <Add> with a <Product>)"
     continue
   fi
-  office=$((office + 1))
   products=$(xmlstarlet sel -t -m '/Configuration/Add/Product' -v '@ID' -o ' ' "$f" 2>/dev/null)
   bits=$(q '/Configuration/Add/@OfficeClientEdition' "$f"); channel=$(q '/Configuration/Add/@Channel' "$f")
   echo "$n: ${products% }${bits:+, ${bits}-bit}${channel:+, channel $channel}"
@@ -78,5 +32,4 @@ for f in "$@"; do
   src=$(q '/Configuration/Add/@SourcePath' "$f")
   [ -z "$src" ] || echo "note: $n installs from $src, which every device must reach at first logon (without it, Office comes from Microsoft's CDN)"
 done
-[ "$office" -le 1 ] || echo "note: $office Office configuration files pass: each one runs, in name order (or software.txt's), and later ones change what earlier ones installed"
 exit 0

@@ -125,9 +125,8 @@ jobs:
 
   # Shared scripts: syntax of every shell script, the served answer-file copy (pe.cmd
   # guard, firmware-installer block, first-logon command) against a synthetic
-  # Schneegans-like answer file, the Office configuration check (container and device
-  # agree on test files), and winpxe's proxy DHCP exchange between two network namespaces.
-  # Monitoring only -- it does not gate the image.
+  # Schneegans-like answer file, and winpxe's proxy DHCP exchange between two network
+  # namespaces. Monitoring only -- it does not gate the image.
   shared-scripts:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
@@ -147,11 +146,6 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends xmlstarlet
           bash test/answerfile/run.sh
-
-      - name: Office configuration checks (container and device agree)
-        run: |
-          jq -e . shared/software/iventoy-software.json > /dev/null
-          bash test/office/run.sh
 
       - name: Proxy DHCP responder (winpxe)
         run: |

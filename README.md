@@ -51,7 +51,7 @@ Then just network-boot the device again. If it refuses both, its Secure Boot key
 ## Install on Unraid
 
 1. Docker tab → **Add Container** → Template URL:
-   `https://raw.githubusercontent.com/Ecsport108/wimguardium/main/unraid/wimguardium.xml`
+   `https://raw.githubusercontent.com/Trelfer/wimguardium/main/unraid/wimguardium.xml`
 2. **Network Type: Custom: br0** (or the interface of your build VLAN) with a **fixed IP outside your DHCP server's pool**. The container must be on the same network segment as the devices: proxy DHCP answers broadcasts.
 3. Check the two paths:
    - **Appdata** `/mnt/user/appdata/wimguardium`.

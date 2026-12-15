@@ -1,19 +1,19 @@
 <?xml version="1.0"?>
 <Container version="2">
   <Name>WIMguardium</Name>
-  <Repository>ghcr.io/ecsport108/wimguardium:latest</Repository>
-  <Registry>https://github.com/Ecsport108/wimguardium/pkgs/container/wimguardium</Registry>
+  <Repository>ghcr.io/trelfer/wimguardium:latest</Repository>
+  <Registry>https://github.com/Trelfer/wimguardium/pkgs/container/wimguardium</Registry>
   <Network>br0</Network>
   <MyIP/>
   <Shell>bash</Shell>
   <Privileged>false</Privileged>
-  <Support>https://github.com/Ecsport108/wimguardium/issues</Support>
-  <Project>https://github.com/Ecsport108/wimguardium</Project>
+  <Support>https://github.com/Trelfer/wimguardium/issues</Support>
+  <Project>https://github.com/Trelfer/wimguardium</Project>
   <Overview>Network installs of Windows 11 with Secure Boot ON, using only Microsoft's own signed boot files: no shim, no key enrollment, nothing to change on the device. Proxy DHCP and TFTP start the Windows boot manager from your stock Windows ISO; WinPE then installs from an SMB share in the container. Works alongside your existing DHCP server (it only adds the network-boot answer). Serves the 2023-signed boot manager by default and the 2011-signed one to devices that still need it, spotting those automatically if you like. Optional builders: the Windows ISO from Microsoft, Intel RST/VMD drivers, an Entra enrollment package, an answer file from a Schneegans generator link, and drivers, runtimes and your own software at first logon.</Overview>
   <Category>Network:Other Tools:</Category>
   <WebUI/>
-  <TemplateURL>https://raw.githubusercontent.com/Ecsport108/wimguardium/main/unraid/wimguardium.xml</TemplateURL>
-  <Icon>https://raw.githubusercontent.com/Ecsport108/wimguardium/main/logo.svg</Icon>
+  <TemplateURL>https://raw.githubusercontent.com/Trelfer/wimguardium/main/unraid/wimguardium.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/Trelfer/wimguardium/main/logo.svg</Icon>
   <ExtraParams>--cap-drop=ALL --cap-add=NET_BIND_SERVICE --cap-add=SETUID --cap-add=SETGID --cap-add=CHOWN --cap-add=KILL --security-opt=no-new-privileges --read-only --tmpfs /run --tmpfs /tmp --tmpfs /var/lib/samba --tmpfs /var/cache/samba --tmpfs /var/log/samba</ExtraParams>
   <PostArgs/>
   <CPUset/>

@@ -1,5 +1,5 @@
 #!/usr/bin/perl
-# Test client for winpxe-proxydhcp: plays a PXE firmware's proxy-DHCP exchange.
+# Test client for wimguardium-proxydhcp: plays a PXE firmware's proxy-DHCP exchange.
 # Usage: client.pl MAC ARCH  -> prints "offer ack FILE", "offer no-ack" or "no offer"
 use strict;
 use warnings;

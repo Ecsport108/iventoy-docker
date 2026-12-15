@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# winpxe entrypoint -- network installs of Windows with Secure Boot on, served with
+# wimguardium entrypoint -- network installs of Windows with Secure Boot on, served with
 # Microsoft's own signed boot files (no shim, no key enrollment on the device).
 #
 # It keeps a stock Windows ISO (optional builder), your answer file, drivers, enrollment
 # package and first-logon software ready, and serves them:
-#   * proxy DHCP (winpxe-proxydhcp) + TFTP (dnsmasq): the device's firmware loads Microsoft's boot manager,
+#   * proxy DHCP (wimguardium-proxydhcp) + TFTP (dnsmasq): the device's firmware loads Microsoft's boot manager,
 #     which loads WinPE (the ISO's Windows Setup PE plus a small start script)
 #   * an SMB share: WinPE maps it as Z: and installs from it
 # The network's own DHCP server keeps handing out addresses; nothing about it changes.
@@ -25,7 +25,7 @@
 #   AUTOUNATTEND_URL, AUTOUNATTEND_AUTO_UPDATE, WINDOWS_ISO, WINDOWS_ISO_AUTO_UPDATE,
 #   WINDOWS_ISO_LANG, WINDOWS_ISO_EDITION, RST_DRIVERS, RST_DRIVERS_AUTO_UPDATE,
 #   PROVISIONING_PACKAGE, WINDOWS_UPDATE_DRIVERS, OEM_DRIVERS, CHIP_DRIVERS,
-#   BLOCK_FIRMWARE_INSTALLERS, RUNTIMES  -> as in the iVentoy image
+#   BLOCK_FIRMWARE_INSTALLERS, RUNTIMES  -> see the README
 #
 # Volumes: /config (settings, answer file, software, served files), /iso (Windows ISO).
 
@@ -37,22 +37,22 @@ PROV_DIR="$CONFIG/provisioning"          # sign-in + package state (secrets, mod
 PROV_OUT="$PROV_DIR/inject"              # generated content ($OEM$\...\enroll.ppkg)
 AUTOINSTALL_DIR="$CONFIG/autoinstall"    # your answer file (autounattend.xml)
 STAGE_SRC="$CONFIG/software-inject"      # generated content (first-logon software stage)
-STAGE_SCRIPT=/usr/local/share/iventoy-docker/iventoy-software.ps1
-STAGE_TOOLS=/usr/local/share/iventoy-docker/iventoy-software.json   # vendor tools + runtimes
+STAGE_SCRIPT=/usr/local/share/wimguardium/wimguardium-software.ps1
+STAGE_TOOLS=/usr/local/share/wimguardium/wimguardium-software.json   # vendor tools + runtimes
 SOFTWARE_DIR="$CONFIG/software"          # your software: software.txt + dropped installers
 SERVE="$CONFIG/serve"
 FALLBACK_DIR="$CONFIG/boot-fallback"
 SMB_PASS_FILE="$CONFIG/.smb-password"
 
-log() { echo "[winpxe] $*" >&2; }
+log() { echo "[wimguardium] $*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
 # Least privilege: everything that downloads, unpacks or writes /config runs as an
 # unprivileged user (Unraid's nobody:users, 99:100, so appdata files are owned the Unraid
 # way). Root only supervises and starts the network services, which drop root themselves.
 BUILDER_UID=99 BUILDER_GID=100
-RUN_DIR=/run/winpxe
-SELF=/usr/local/bin/winpxe-entrypoint
+RUN_DIR=/run/wimguardium
+SELF=/usr/local/bin/wimguardium-entrypoint
 as_builder() { setpriv --reuid="$BUILDER_UID" --regid="$BUILDER_GID" --clear-groups -- env HOME=/tmp "$@"; }
 
 prepare_config() {
@@ -97,8 +97,7 @@ mkdir -p "$ISO_DIR" "$INJECT_SRC" "$AUTOINSTALL_DIR" "$SOFTWARE_DIR" "$SERVE" "$
 EOF
 
 # The install share's password (in WinPE, so any device that network-boots can read the
-# share: it holds Microsoft media, your answer file and the enrollment package, just as
-# the iVentoy image's injection archive did).
+# share: it holds Microsoft media, your answer file and the enrollment package).
 if [ ! -s "$SMB_PASS_FILE" ]; then
   ( umask 077; head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24 > "$SMB_PASS_FILE" )
 fi
@@ -141,12 +140,12 @@ build_ppkg_once() {
   esac
 }
 
-# First-logon software stage (drivers, runtimes, your software): iventoy-software.ps1 and
+# First-logon software stage (drivers, runtimes, your software): wimguardium-software.ps1 and
 # its catalog are served in $OEM$ (-> C:\Windows\Setup\Scripts), your software folder goes
-# to C:\Windows\Setup\Software, and winpxe-stage adds the script's call to the served
+# to C:\Windows\Setup\Software, and wimguardium-stage adds the script's call to the served
 # answer file's FirstLogon commands. Only with an answer file that has FirstLogon commands.
 stage_on() {
-  [ -n "$(iventoy-software-args)" ] || return 1
+  [ -n "$(wimguardium-software-args)" ] || return 1
   grep -lsq '<FirstLogonCommands>' "$AUTOINSTALL_DIR"/* 2>/dev/null
 }
 listing(){ ( cd "$1" 2>/dev/null && find . -type f -printf '%p %s %T@\n' | sort ); }
@@ -158,8 +157,8 @@ stage_software() {
     for f in "$STAGE_SCRIPT" "$STAGE_TOOLS"; do
       cmp -s "$f" "$dir/$(basename "$f")" || cp -f "$f" "$dir/"
     done
-    # Your software folder: linked, and synced from there to the install share by winpxe-stage.
-    if [[ "$(iventoy-software-args)" == *" -Software"* ]]; then
+    # Your software folder: linked, and synced from there to the install share by wimguardium-stage.
+    if [[ "$(wimguardium-software-args)" == *" -Software"* ]]; then
       [ -L "$sw" ] || { rm -rf "$sw"; ln -s "$SOFTWARE_DIR" "$sw"; }
       local now; now=$(listing "$SOFTWARE_DIR" | sha256sum | cut -c1-16)
       if [ "$now" != "$(cat "$CONFIG/.software-listing" 2>/dev/null)" ]; then
@@ -177,7 +176,7 @@ stage_software() {
 
 
 # Drivers for WinPE ($WinPEDriver$: Intel RST/VMD, your extra drivers) and your custom
-# content, packed by winject-build like the iVentoy image does; winpxe-stage splits it
+# content, packed by winject-build; wimguardium-stage splits it
 # between WinPE and the install share. (The software stage goes to the share directly.)
 build_inject_once() {
   local drv="${RST_DRIVERS:-false}"; drv="${drv,,}"
@@ -245,7 +244,7 @@ build_autounattend_once() {
 
 # Build what is served (WinPE, boot configuration, install share, service settings).
 stage_serve() {
-  ( flock 200; /usr/local/bin/winpxe-stage 2>&1 ) 200>"$CONFIG/.winpxe-stage.lock"
+  ( flock 200; /usr/local/bin/wimguardium-stage 2>&1 ) 200>"$CONFIG/.wimguardium-stage.lock"
   case $? in 0|3) ;; *) log "WARNING: could not update the served files; the previous ones stay in place";; esac
   touch "$RUN_DIR/staged"   # services start after the first pass, never on stale settings
 }
@@ -276,20 +275,20 @@ next_occurrence() {  # echoes the epoch of the next HH:MM in local time
 }
 
 # ---------------------------------------------------------------- services
-# Network boot (winpxe-proxydhcp for proxy DHCP, dnsmasq for TFTP) and smbd, started once
-# winpxe-stage has produced their settings, and restarted when those change.
+# Network boot (wimguardium-proxydhcp for proxy DHCP, dnsmasq for TFTP) and smbd, started once
+# wimguardium-stage has produced their settings, and restarted when those change.
 dns_sum=""; smb_sum=""; dns_retry=0; smb_retry=0
 sum_of() { sha256sum "$1" 2>/dev/null | cut -c1-32; }
-netboot_running() { pgrep -x dnsmasq >/dev/null && pgrep -f /usr/local/bin/winpxe-proxydhcp >/dev/null; }
+netboot_running() { pgrep -x dnsmasq >/dev/null && pgrep -f /usr/local/bin/wimguardium-proxydhcp >/dev/null; }
 netboot_sum() { cat "$SERVE/dnsmasq.conf" "$SERVE/proxydhcp.args" 2>/dev/null | sha256sum | cut -c1-32; }
 smbd_running() { pgrep -x smbd >/dev/null; }
 start_netboot() {
-  pkill -x dnsmasq 2>/dev/null; pkill -f /usr/local/bin/winpxe-proxydhcp 2>/dev/null; sleep 1
+  pkill -x dnsmasq 2>/dev/null; pkill -f /usr/local/bin/wimguardium-proxydhcp 2>/dev/null; sleep 1
   dns_sum=$(netboot_sum)
   local args; read -r -a args < "$SERVE/proxydhcp.args"
-  ( { /usr/local/bin/winpxe-proxydhcp "${args[@]}" &
+  ( { /usr/local/bin/wimguardium-proxydhcp "${args[@]}" &
       dnsmasq --keep-in-foreground --log-facility=- --conf-file="$SERVE/dnsmasq.conf"; } 2>&1 \
-      | as_builder /usr/local/bin/winpxe-watch ) &
+      | as_builder /usr/local/bin/wimguardium-watch ) &
   sleep 2
   if netboot_running; then log "network boot (proxy DHCP + TFTP) running"
   else log "WARNING: network boot did not start (see the line above); trying again in 5 minutes"; dns_retry=$(( $(date +%s) + 300 )); fi
@@ -317,7 +316,7 @@ expire_fallback() {  # fallback entries the watcher added expire, so a device is
   local days="${FALLBACK_EXPIRY_DAYS:-30}"
   [[ "$days" =~ ^[0-9]+$ ]] || days=30
   if [ -n "$(find "$FALLBACK_DIR" -type f -mtime +"$days" 2>/dev/null | head -n1)" ]; then
-    find "$FALLBACK_DIR" -type f -mtime +"$days" -print -delete | sed 's#.*/#[winpxe] fallback entry expired: #' >&2
+    find "$FALLBACK_DIR" -type f -mtime +"$days" -print -delete | sed 's#.*/#[wimguardium] fallback entry expired: #' >&2
   fi
 }
 
@@ -366,7 +365,7 @@ stop() {
   pkill -TERM -f /usr/local/bin/winject-build 2>/dev/null || true
   pkill -TERM -f /usr/local/bin/ppkg-build 2>/dev/null || true
   pkill -TERM -x dnsmasq 2>/dev/null || true
-  pkill -TERM -f /usr/local/bin/winpxe-proxydhcp 2>/dev/null || true
+  pkill -TERM -f /usr/local/bin/wimguardium-proxydhcp 2>/dev/null || true
   pkill -TERM -x smbd 2>/dev/null || true
   exit 0
 }

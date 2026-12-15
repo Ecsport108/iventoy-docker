@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# iventoy-software-args -- print the switches for iventoy-software.ps1 from the container's
+# wimguardium-software-args -- print the switches for wimguardium-software.ps1 from the container's
 # settings (empty: the first-logon software stage is off). Shared by the entrypoint and the
 # answer-file step so both read the settings the same way.
 #
-#   iventoy-software-args             the switches, e.g. " -WindowsUpdate -Runtimes all"
-#   iventoy-software-args --command   the whole FirstLogon command line that runs the script
+#   wimguardium-software-args             the switches, e.g. " -WindowsUpdate -Runtimes all"
+#   wimguardium-software-args --command   the whole FirstLogon command line that runs the script
 #                                     with those switches (empty when the stage is off)
 #
 #   WINDOWS_UPDATE_DRIVERS  true             -> -WindowsUpdate
@@ -21,14 +21,14 @@ case "$(lc "${OEM_DRIVERS:-false}")" in
   business|true) a+=" -Oem business" ;;
   all)           a+=" -Oem all" ;;
   false|"")      ;;
-  *)             echo "[iventoy-software-args] OEM_DRIVERS='${OEM_DRIVERS}' is not false, business or all; ignoring it" >&2 ;;
+  *)             echo "[wimguardium-software-args] OEM_DRIVERS='${OEM_DRIVERS}' is not false, business or all; ignoring it" >&2 ;;
 esac
 [ "$(lc "${CHIP_DRIVERS:-false}")" = true ] && a+=" -Chip"
 case "$(lc "${RUNTIMES:-false}")" in
   supported) a+=" -Runtimes supported" ;;
   all|true)  a+=" -Runtimes all" ;;
   false|"")  ;;
-  *)         echo "[iventoy-software-args] RUNTIMES='${RUNTIMES}' is not false, supported or all; ignoring it" >&2 ;;
+  *)         echo "[wimguardium-software-args] RUNTIMES='${RUNTIMES}' is not false, supported or all; ignoring it" >&2 ;;
 esac
 # Your software: a software.txt with at least one line that isn't blank or a comment, or
 # an installer or Office configuration file dropped in the folder.
@@ -37,7 +37,7 @@ if grep -qsvE '^[[:space:]]*(#|$)' "$SOFTWARE_DIR/software.txt" \
    || [ -n "$(find "$SOFTWARE_DIR" -maxdepth 1 -type f -iname '*.xml' -exec grep -lqsi '<Configuration' {} \; -print 2>/dev/null | head -n1)" ]; then
   a+=" -Software"
 fi
-# Testing: install these iventoy-software.json entries (comma-separated names) whatever the
+# Testing: install these wimguardium-software.json entries (comma-separated names) whatever the
 # hardware. Only with the stage otherwise on.
 if [ -n "$a" ] && [ -n "${DRIVERS_INCLUDE:-}" ]; then
   inc="${DRIVERS_INCLUDE//\"/}"
@@ -45,7 +45,7 @@ if [ -n "$a" ] && [ -n "${DRIVERS_INCLUDE:-}" ]; then
 fi
 if [ "${1:-}" = --command ]; then
   # The script lands in C:\Windows\Setup\Scripts through the injection archive ($OEM$).
-  [ -n "$a" ] && printf 'powershell.exe -WindowStyle "Normal" -ExecutionPolicy "Bypass" -NoProfile -File "C:\\Windows\\Setup\\Scripts\\iventoy-software.ps1"%s' "$a"
+  [ -n "$a" ] && printf 'powershell.exe -WindowStyle "Normal" -ExecutionPolicy "Bypass" -NoProfile -File "C:\\Windows\\Setup\\Scripts\\wimguardium-software.ps1"%s' "$a"
   exit 0
 fi
 printf '%s' "$a"

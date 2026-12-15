@@ -1,8 +1,8 @@
 <#
-iventoy-software.ps1 -- first-logon software stage for unattended Windows builds served by
-iventoy-docker: drivers, runtimes and your own software.
+wimguardium-software.ps1 -- first-logon software stage for unattended Windows builds served by
+WIMguardium: drivers, runtimes and your own software.
 
-Runs once, from the answer file's FirstLogon commands (iventoy-docker inserts the call
+Runs once, from the answer file's FirstLogon commands (WIMguardium inserts the call
 ahead of the answer file's own first-logon script, so it finishes before enrollment and
 the final restart). It never fails the build and never restarts the machine: every step
 logs and moves on. Everything is installed for all users.
@@ -12,10 +12,10 @@ logs and moves on. Everything is installed for all users.
                          unattended: Dell Command Update, HP Image Assistant, Lenovo updates
                          (LSUClient, plus Lenovo System Update on Think models); otherwise the
                          model's OEM driver pack if one exists
-  -Oem all            3. as business, plus the OEM's consumer tool (iventoy-software.json) where
+  -Oem all            3. as business, plus the OEM's consumer tool (wimguardium-software.json) where
                          no business tool supports the model. Most consumer tools cannot run
                          updates unattended, so they are installed for the user to run.
-  -Chip               4. the chip vendors' driver tools (Intel, NVIDIA, AMD; iventoy-software.json)
+  -Chip               4. the chip vendors' driver tools (Intel, NVIDIA, AMD; wimguardium-software.json)
   -Runtimes supported 5. runtimes still supported by their makers: Visual C++ 2015 and later,
                          every supported .NET (Desktop x64 + x86, ASP.NET Core), .NET Framework
                          3.5, VSTO, and every Java LTS Eclipse Temurin ships (JRE)
@@ -24,7 +24,7 @@ logs and moves on. Everything is installed for all users.
                          release, DirectX 9 (June 2010). These get no more security fixes.
   -Software           6. your software: C:\Windows\Setup\Software\software.txt (winget, Store
                          and download lines) and any installers dropped next to it
-  -Include NAME       install these iventoy-software.json entries whatever the hardware (testing)
+  -Include NAME       install these wimguardium-software.json entries whatever the hardware (testing)
 
 Built on other projects, downloaded at run time and not part of this one:
   OSD module (OSDCloud), David Segura / Recast Software, GPL-3.0  https://github.com/OSDeploy/OSD
@@ -47,7 +47,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 $LogDir = 'C:\ProgramData\Build'
-$Work = Join-Path $env:windir 'Temp\iventoy-software'
+$Work = Join-Path $env:windir 'Temp\wimguardium-software'
 $SoftDir = Join-Path $env:windir 'Setup\Software'
 New-Item -Path $LogDir, $Work -ItemType Directory -Force | Out-Null
 Start-Transcript -Path (Join-Path $LogDir 'Software.log') -Append | Out-Null
@@ -349,7 +349,7 @@ function Enable-Feature([string]$Name) {
     catch { Step "  Windows feature $Name failed: $($_.Exception.Message)"; return $false }
 }
 
-# One iventoy-software.json entry: its sources in order until one installs.
+# One wimguardium-software.json entry: its sources in order until one installs.
 function Install-Tool($Tool) {
     Step "$($Tool.name)"
     foreach ($s in $Tool.sources) {
@@ -441,7 +441,7 @@ function Install-Runtimes([string]$Level) {
     $all = $Level -eq 'all'
     $arm = $env:PROCESSOR_ARCHITECTURE -eq 'ARM64'
     Step "Runtimes: $(if ($all) { 'supported and out-of-support' } else { 'supported only' })"
-    # Fixed entries (Visual C++, .NET Framework 3.5, VSTO, DirectX) from iventoy-software.json
+    # Fixed entries (Visual C++, .NET Framework 3.5, VSTO, DirectX) from wimguardium-software.json
     foreach ($t in @($tools.runtimes | Where-Object { ($all -or $_.level -ne 'all') -and ($arm -or -not $_.arm64) })) { [void](Install-Tool $t) }
     Install-DotNet $all
     Install-Java
@@ -644,15 +644,15 @@ function Test-Match($m) {
     return $true
 }
 
-Step 'Software stage (iventoy-docker)'
+Step 'Software stage (WIMguardium)'
 Step "Device: $Make | $($cs.Model) | $($csp.Version) | board $($board.Manufacturer) $($board.Product) | $(if ($isLaptop) { 'laptop' } else { 'desktop' })"
 $wpbt = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name DisableWpbtExecution -ErrorAction SilentlyContinue).DisableWpbtExecution
 Step "Software installs from firmware (WPBT): $(if ($wpbt -eq 1) { 'blocked' } else { 'allowed' })"
 Step "Settings:$(if ($WindowsUpdate) { ' Windows Update' })$(if ($Oem) { " OEM=$Oem" })$(if ($Chip) { ' chip vendors' })$(if ($Runtimes) { " runtimes=$Runtimes" })$(if ($Software) { ' your software' })$(if ($Include) { " include=$($Include -join ',')" })"
 
 $tools = $null
-try { $tools = Get-Content -Path (Join-Path $PSScriptRoot 'iventoy-software.json') -Raw -ErrorAction Stop | ConvertFrom-Json }
-catch { Step "Tool list iventoy-software.json not readable ($($_.Exception.Message)); consumer and chip tools and fixed runtimes are skipped" }
+try { $tools = Get-Content -Path (Join-Path $PSScriptRoot 'wimguardium-software.json') -Raw -ErrorAction Stop | ConvertFrom-Json }
+catch { Step "Tool list wimguardium-software.json not readable ($($_.Exception.Message)); consumer and chip tools and fixed runtimes are skipped" }
 
 # ---- network (wait up to 5 minutes). Without it only installers already in the software
 # folder can run; Windows Update installs drivers later.
@@ -796,7 +796,7 @@ if ($tools -and $Chip) {
 # ---- named entries (testing)
 foreach ($n in $Include) {
     $t = @($tools.consumer) + @($tools.chip) + @($tools.runtimes) | Where-Object { $_.name -eq $n } | Select-Object -First 1
-    if ($t) { [void](Install-Tool $t) } else { Step "No iventoy-software.json entry named '$n'" }
+    if ($t) { [void](Install-Tool $t) } else { Step "No wimguardium-software.json entry named '$n'" }
 }
 
 # ---- 5. runtimes, the foundation your software builds on

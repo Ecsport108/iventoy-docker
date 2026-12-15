@@ -107,7 +107,7 @@ pack(){
   rm -f "$wlog"
   wimlib-imagex info "$part" --xml 2>/dev/null | tr -d '\000' | grep "<PACKAGEID>{$pid}</PACKAGEID>" >/dev/null \
     || { rm -f "$part"; die "pack: built package is missing its identity"; }
-  chmod 0644 "$part"   # iVentoy/winject only need to read it
+  chmod 0644 "$part"   # winject only needs to read it
   mv -f "$part" "$out"
 }
 

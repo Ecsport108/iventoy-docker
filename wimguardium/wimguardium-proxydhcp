@@ -1,5 +1,5 @@
 #!/usr/bin/perl
-# winpxe-proxydhcp -- answers network-boot (PXE) requests from 64-bit UEFI devices with the boot
+# wimguardium-proxydhcp -- answers network-boot (PXE) requests from 64-bit UEFI devices with the boot
 # manager to load over TFTP, next to the network's own DHCP server (proxy DHCP). It hands out
 # no addresses and answers nothing else.
 #
@@ -16,20 +16,20 @@
 # FALLBACK_BOOT_MACS or has a file in /config/boot-fallback/ (and that file exists in the TFTP
 # folder), otherwise bootmgfw.efi.
 #
-# Writes one line per answer to stdout, read by winpxe-watch:
+# Writes one line per answer to stdout, read by wimguardium-watch:
 #   proxydhcp offer MAC
 #   proxydhcp boot MAC IP FILE
 #   proxydhcp skip MAC REASON
 #
-# Usage: winpxe-proxydhcp SERVER_IP TFTP_ROOT
+# Usage: wimguardium-proxydhcp SERVER_IP TFTP_ROOT
 use strict;
 use warnings;
 use Socket qw(:DEFAULT inet_aton inet_ntoa);
 use IO::Handle;
 
 my ($server_ip, $tftp_root) = @ARGV;
-die "usage: winpxe-proxydhcp SERVER_IP TFTP_ROOT\n" unless $server_ip && $tftp_root;
-my $server = inet_aton($server_ip) or die "winpxe-proxydhcp: bad server address $server_ip\n";
+die "usage: wimguardium-proxydhcp SERVER_IP TFTP_ROOT\n" unless $server_ip && $tftp_root;
+my $server = inet_aton($server_ip) or die "wimguardium-proxydhcp: bad server address $server_ip\n";
 my $fallback_dir = '/config/boot-fallback';
 my $magic = pack('C4', 99, 130, 83, 99);
 STDOUT->autoflush(1);
@@ -44,7 +44,7 @@ sub listen_udp {
     setsockopt($s, SOL_SOCKET, SO_REUSEADDR, 1) or die "SO_REUSEADDR: $!\n";
     setsockopt($s, SOL_SOCKET, SO_BROADCAST, 1) or die "SO_BROADCAST: $!\n";
     # Port 67 must be bound to every address to hear broadcasts.
-    bind($s, sockaddr_in($port, INADDR_ANY)) or die "winpxe-proxydhcp: cannot use UDP port $port: $!\n";
+    bind($s, sockaddr_in($port, INADDR_ANY)) or die "wimguardium-proxydhcp: cannot use UDP port $port: $!\n";
     return $s;
 }
 my $s67   = listen_udp(67);
@@ -53,7 +53,7 @@ my $s4011 = listen_udp(4011);
 if ($> == 0) {
     $) = "65534 65534"; $( = 65534;
     $< = $> = 65534;
-    die "winpxe-proxydhcp: could not drop root\n" if $> == 0 || $< == 0;
+    die "wimguardium-proxydhcp: could not drop root\n" if $> == 0 || $< == 0;
 }
 
 sub parse {  # BOOTP/DHCP packet -> hash, or undef

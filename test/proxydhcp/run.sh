@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Checks winpxe-proxydhcp end to end over a virtual cable between two network namespaces:
+# Checks wimguardium-proxydhcp end to end over a virtual cable between two network namespaces:
 # a 64-bit UEFI DISCOVER gets an offer, the port-4011 REQUEST gets the right boot file (the
 # default, then the fallback once the device is on the list), and a legacy-BIOS request gets
 # nothing. Needs root (namespaces) and perl. Usage: sudo bash test/proxydhcp/run.sh
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-responder="$here/../../winpxe/winpxe-proxydhcp"
+responder="$here/../../wimguardium/wimguardium-proxydhcp"
 client="$here/client.pl"
 work=$(mktemp -d)
 chmod 0755 "$work"   # the responder reads it after dropping to nobody

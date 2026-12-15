@@ -1,6 +1,6 @@
 {
   "about": [
-    "Catalog for iventoy-software.ps1: vendor update tools (OEM_DRIVERS=all, CHIP_DRIVERS=true) and",
+    "Catalog for wimguardium-software.ps1: vendor update tools (OEM_DRIVERS=all, CHIP_DRIVERS=true) and",
     "fixed runtimes (RUNTIMES). Business tools (Dell Command Update, HP Image Assistant, Lenovo) are",
     "chosen in the script from each vendor's own support check; .NET and Java versions are resolved",
     "in the script from Microsoft's and Adoptium's release catalogs.",

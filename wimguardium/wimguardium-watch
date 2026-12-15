@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# winpxe-watch -- reads the network-boot log on stdin (winpxe-proxydhcp's answers and dnsmasq's
+# wimguardium-watch -- reads the network-boot log on stdin (wimguardium-proxydhcp's answers and dnsmasq's
 # TFTP lines) and writes a readable account of each network boot to the container log. With
 # AUTO_FALLBACK=true it also spots devices whose firmware refused the boot manager under
 # Secure Boot, and gives them the other one from their next network boot on.
@@ -12,7 +12,7 @@
 # costs no more than one boot with the other boot manager).
 #
 # The fallback list is /config/boot-fallback: one file per device ("<mac>,set:fallback"),
-# read by winpxe-proxydhcp at each request. Entries expire (see the entrypoint), so a device
+# read by wimguardium-proxydhcp at each request. Entries expire (see the entrypoint), so a device
 # that was updated in the meantime goes back to the default boot manager.
 set -u
 FALLBACK_DIR=/config/boot-fallback
@@ -72,7 +72,7 @@ while :; do
         set -- $line
         say "$3: network boot ignored: not a 64-bit UEFI device (${4//-/ })" ;;
       "proxydhcp "*) ;;
-      "winpxe-proxydhcp: "*|"dnsmasq: "*)
+      "wimguardium-proxydhcp: "*|"dnsmasq: "*)
         echo "$line" >&2 ;;   # fatal start-up errors
       *"dnsmasq-tftp"*"error "*" received from "*)
         probe[${line##* }]=1 ;;   # a size probe ends with an abort, then dnsmasq logs "sent"

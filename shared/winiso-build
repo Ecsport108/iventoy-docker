@@ -4,7 +4,7 @@
 #
 # BETA / best-effort: relies on undocumented Microsoft catalog behaviour and on the
 # layout of the consumer ESD. May break at any Windows release. Produces *stock*
-# Microsoft media -- it does not modify the image; all iVentoy customisation stays
+# Microsoft media -- it does not modify the image; all customisation stays
 # outside the ISO. You are responsible for your own Windows licensing.
 #
 #   winiso-build --target <latest|26H2|26300|26100.4349> --out <dir> [options]
@@ -44,7 +44,7 @@ while [ $# -gt 0 ]; do
     --work)   WORK="$2"; shift 2;;
     --lang)   LANG_CODE="$(echo "$2" | tr '[:upper:]' '[:lower:]')"; shift 2;;
     --arch)   ARCH="$2"; shift 2;;
-    --out-name) NAME="$2"; shift 2;;    # fixed output basename (no .iso); stable path for iVentoy
+    --out-name) NAME="$2"; shift 2;;    # fixed output basename (no .iso); a stable path for the container
     --delete-old) DELOLD=1; shift;;     # remove the builder's own superseded ISOs after a successful build
     --ms-root) MSROOT="$2"; shift 2;;   # Microsoft Root CA 2011 PEM (verifies the dynamic catalog endpoint)
     --force)  FORCE=1; shift;;
@@ -159,7 +159,7 @@ select_rows(){
 #
 # install.wim is a single file even when it is over 4 GiB: the ISO carries a UDF
 # filesystem (as Microsoft's own media do), so nothing is split. A split install.swm set
-# installs fine but PXE servers such as iVentoy then see only a generic WinPE disc.
+# installs fine but some PXE servers then see only a generic WinPE disc.
 reconstruct(){
   local esd="$1" stage="$2"
   rm -rf "$stage"; mkdir -p "$stage"
@@ -194,7 +194,7 @@ reconstruct(){
 # stays intact). Prefers the no-prompt UEFI image so an unattended network boot never
 # stalls on "Press any key to boot...". UDF + ISO 9660 bridge (like Microsoft's media):
 # genisoimage writes the >4 GiB install.wim whole into UDF (-allow-limited-size); the
-# ISO 9660 view records a truncated size, which Windows and iVentoy ignore (they read UDF).
+# ISO 9660 view records a truncated size, which Windows ignores (it reads UDF).
 make_iso(){
   local stage="$1" out="$2" volid="$3"
   local bios="boot/etfsboot.com" efi

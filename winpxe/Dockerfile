@@ -26,13 +26,13 @@ COPY winpxe/winpxe-entrypoint winpxe/winpxe-stage winpxe/winpxe-watch winpxe/win
 # Shared with the iVentoy image (see shared/): the Windows ISO, injection and enrollment
 # package builders, the served answer-file copy and the first-logon software stage.
 COPY shared/winiso-build shared/winject-build shared/ppkg-build shared/answerfile-build \
-     shared/software/iventoy-software-args /usr/local/bin/
+     shared/software/iventoy-software-args shared/software/office-config-check /usr/local/bin/
 COPY shared/ms-root-2011.pem /usr/local/share/winiso/ms-root-2011.pem
 COPY shared/ppkg-template/ /usr/local/share/ppkg-template/
 COPY shared/software/iventoy-software.ps1 shared/software/iventoy-software.json /usr/local/share/iventoy-docker/
 RUN chmod 0755 /usr/local/bin/winpxe-entrypoint /usr/local/bin/winpxe-stage /usr/local/bin/winpxe-watch /usr/local/bin/winpxe-proxydhcp \
       /usr/local/bin/winiso-build /usr/local/bin/winject-build /usr/local/bin/ppkg-build \
-      /usr/local/bin/answerfile-build /usr/local/bin/iventoy-software-args
+      /usr/local/bin/answerfile-build /usr/local/bin/iventoy-software-args /usr/local/bin/office-config-check
 
 ENV SERVER_IP="" \
     AUTO_INSTALL=menu \

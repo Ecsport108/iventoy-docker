@@ -35,13 +35,13 @@ COPY iventoy/iventoy-entrypoint iventoy/iventoy-config /usr/local/bin/
 # - the served answer-file copy (pe.cmd guard, firmware-installer block, first-logon step)
 # - the first-logon software stage (drivers, runtimes, your software)
 COPY shared/winiso-build shared/winject-build shared/ppkg-build shared/answerfile-build \
-     shared/software/iventoy-software-args /usr/local/bin/
+     shared/software/iventoy-software-args shared/software/office-config-check /usr/local/bin/
 COPY shared/ms-root-2011.pem /usr/local/share/winiso/ms-root-2011.pem
 COPY shared/ppkg-template/ /usr/local/share/ppkg-template/
 COPY shared/software/iventoy-software.ps1 shared/software/iventoy-software.json /usr/local/share/iventoy-docker/
 RUN chmod 0755 /usr/local/bin/iventoy-entrypoint /usr/local/bin/iventoy-config \
       /usr/local/bin/winiso-build /usr/local/bin/winject-build /usr/local/bin/ppkg-build \
-      /usr/local/bin/answerfile-build /usr/local/bin/iventoy-software-args
+      /usr/local/bin/answerfile-build /usr/local/bin/iventoy-software-args /usr/local/bin/office-config-check
 
 ENV IVENTOY_VERSION="" \
     AUTO_START_PXE=true \

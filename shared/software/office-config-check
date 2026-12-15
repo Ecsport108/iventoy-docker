@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# office-config-check [FILE.xml ...] -- describe the Office configuration files in the software
+# folder (made with Microsoft's Office Customization Tool, config.office.com) and warn about
+# settings that don't suit an unattended build. Read-only: the files are used as they are.
+# With no arguments: every .xml in $SOFTWARE_DIR (default /config/software).
+# Prints one line per finding, for the container log.
+SOFTWARE_DIR="${SOFTWARE_DIR:-/config/software}"
+if [ $# -eq 0 ]; then
+  mapfile -t files < <(find "$SOFTWARE_DIR" -maxdepth 1 -type f -iname '*.xml' 2>/dev/null | sort)
+  set -- "${files[@]}"
+fi
+q() { xmlstarlet sel -t -v "$1" "$2" 2>/dev/null; }
+for f in "$@"; do
+  n=$(basename "$f")
+  if ! xmlstarlet val -q -w "$f" >/dev/null 2>&1; then
+    grep -qsi '<Configuration' "$f" && echo "WARNING: $n is not valid XML; the build skips it"
+    continue
+  fi
+  [ "$(q 'name(/*)' "$f")" = Configuration ] || continue   # some other XML file: not an Office one
+  if [ "$(q 'count(/Configuration/Add/Product)' "$f")" = 0 ]; then
+    echo "WARNING: $n installs nothing (no <Add> with a <Product>); the build skips it"
+    continue
+  fi
+  products=$(xmlstarlet sel -t -m '/Configuration/Add/Product' -v '@ID' -o ' ' "$f" 2>/dev/null)
+  bits=$(q '/Configuration/Add/@OfficeClientEdition' "$f"); channel=$(q '/Configuration/Add/@Channel' "$f")
+  echo "$n: ${products% }${bits:+, ${bits}-bit}${channel:+, channel $channel}"
+  level=$(q '/Configuration/Display/@Level' "$f"); eula=$(q '/Configuration/Display/@AcceptEULA' "$f")
+  [ "${level,,}" = none ] \
+    || echo "WARNING: $n shows Office setup's window during the build (Display Level is '${level:-Full}'; choose 'Off' for the installation display in the customization tool)"
+  [ "${eula^^}" = TRUE ] \
+    || echo "WARNING: $n doesn't accept the license terms for users (AcceptEULA), so each user is asked at the first start of Office"
+  src=$(q '/Configuration/Add/@SourcePath' "$f")
+  [ -z "$src" ] || echo "note: $n installs from $src, which every device must reach at first logon (without it, Office comes from Microsoft's CDN)"
+done
+exit 0

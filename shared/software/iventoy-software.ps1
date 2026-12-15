@@ -452,6 +452,7 @@ function Install-File([string]$Path, [string]$Switches, [bool]$Signed) {
             if (-not $Switches) { return $false }
             return (Invoke-Installer $Path $Switches)
         }
+        '.xml' { return (Install-Office $Path) }
         { $_ -in '.msix', '.msixbundle', '.appx', '.appxbundle' } {
             try {
                 Step "  provisioning $name for all users"
@@ -460,8 +461,40 @@ function Install-File([string]$Path, [string]$Switches, [bool]$Signed) {
             }
             catch { Step "  provisioning failed: $($_.Exception.Message)"; return $false }
         }
-        default { Step "  $name is not an installer this stage runs (msi, exe, msix, appx)"; return $false }
+        default { Step "  $name is not an installer this stage runs (msi, exe, msix, appx, Office configuration xml)"; return $false }
     }
+}
+# Microsoft 365 Apps / Office: a configuration file made with Microsoft's Office Customization
+# Tool (config.office.com), run by the Office Deployment Tool's setup.exe, downloaded every
+# build from Microsoft's Office CDN (always the current one) and checked to be signed by
+# Microsoft. The file is used unchanged; Office itself comes from wherever it says (by
+# default Microsoft's CDN).
+$OfficeSetupUrl = 'https://officecdn.microsoft.com/pr/wsus/setup.exe'
+function Test-OfficeXml([string]$Path) {
+    try {
+        $x = [xml](Get-Content -LiteralPath $Path -Raw -ErrorAction Stop)
+        return ($x.DocumentElement.LocalName -eq 'Configuration' -and $null -ne $x.DocumentElement.SelectSingleNode('Add/Product'))
+    }
+    catch { return $false }
+}
+function Install-Office([string]$Path) {
+    $name = Split-Path $Path -Leaf
+    if (-not (Test-OfficeXml $Path)) { Step "  $name is not an Office configuration file (from config.office.com: <Configuration> with <Add> and a <Product>)"; return $false }
+    if (-not $online) { Step '  skipped: no internet connection'; return $false }
+    $dir = Join-Path $Work 'office'
+    New-Item -Path $dir -ItemType Directory -Force | Out-Null
+    $setup = Join-Path $dir 'setup.exe'
+    try { Get-File $OfficeSetupUrl $setup }
+    catch { Step "  could not download the Office Deployment Tool: $($_.Exception.Message)"; return $false }
+    if (-not (Test-Signed $setup '^CN=Microsoft Corporation,')) { return $false }
+    Step "  Office Deployment Tool $((Get-Item $setup).VersionInfo.FileVersion), signed by Microsoft"
+    $xml = Join-Path $dir $name
+    Copy-Item -LiteralPath $Path -Destination $xml -Force
+    $ok = Invoke-Installer $setup "/configure `"$xml`"" -Minutes 120
+    $c2r = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration' -ErrorAction SilentlyContinue
+    if ($c2r -and $c2r.VersionToReport) { Step "  Office $($c2r.VersionToReport) ($($c2r.Platform)): $($c2r.ProductReleaseIds)" }
+    elseif ($ok) { Step '  setup ended without an Office installation (its log is in C:\Windows\Temp)'; $ok = $false }
+    return $ok
 }
 # A download link: saved under the name the server gives (or the link's), checked, installed.
 function Install-Link([string]$Url, [string]$Switches) {
@@ -505,6 +538,12 @@ function Install-YourSoftware {
         if ($item -match '^winget:(.+)$') { $ok = $online -and (Install-Winget $Matches[1].Trim() $sw) }
         elseif ($item -match '^store:(.+)$') { $ok = $online -and (Install-StoreApp $Matches[1].Trim() $null) }
         elseif ($item -match '^https?://') { $ok = $online -and (Install-Link $item $sw) }
+        elseif ($item -match '^office:(.+)$') {
+            $x = $Matches[1].Trim(); $named[$x.ToLower()] = $true
+            $path = Join-Path $SoftDir $x
+            if (Test-Path -LiteralPath $path -PathType Leaf) { $ok = Install-Office $path }
+            else { Step "  $x is not in the software folder" }
+        }
         else {
             $path = Join-Path $SoftDir $item
             $named[$item.ToLower()] = $true
@@ -515,7 +554,7 @@ function Install-YourSoftware {
         Step "  $(if ($ok) { 'done' } else { 'not installed' })"
     }
     $files = @(Get-ChildItem -Path $SoftDir -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Extension -in '.exe', '.msi', '.msix', '.msixbundle', '.appx', '.appxbundle' -and -not $named[$_.Name.ToLower()] } |
+        Where-Object { ($_.Extension -in '.exe', '.msi', '.msix', '.msixbundle', '.appx', '.appxbundle' -or ($_.Extension -eq '.xml' -and (Test-OfficeXml $_.FullName))) -and -not $named[$_.Name.ToLower()] } |
         Sort-Object Name)
     foreach ($f in $files) {
         Step "Your software: $($f.Name)"

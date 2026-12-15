@@ -137,7 +137,7 @@ jobs:
         run: |
           set -euo pipefail
           for f in shared/winiso-build shared/winject-build shared/ppkg-build shared/answerfile-build \
-                   shared/software/iventoy-software-args iventoy/iventoy-entrypoint iventoy/iventoy-config \
+                   shared/software/iventoy-software-args shared/software/office-config-check iventoy/iventoy-entrypoint iventoy/iventoy-config \
                    winpxe/winpxe-entrypoint winpxe/winpxe-stage winpxe/winpxe-watch; do
             bash -n "$f" && echo "ok  $f"
           done

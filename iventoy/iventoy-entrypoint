@@ -134,6 +134,11 @@ rm -rf "$CONFIG/drivers-inject"   # the stage's staging folder before it was ren
 #https://example.com/download/latest/agent.msi
 #https://example.com/download/latest/setup.exe | /S
 #
+# Microsoft 365 Apps / Office: make a configuration at config.office.com, export it and put
+# the .xml in this folder (it installs with the other files below), or name it here to set
+# when it runs:
+#office:Configuration.xml
+#
 # Installer files: any .msi, .exe, .msix or .appx placed in this folder installs too, after
 # the lines above, in name order (prefix names with 01-, 02- to set the order). A .mst with
 # the same name as an .msi is applied to it. Name a file here to set its order or switches:
@@ -338,6 +343,7 @@ stage_software() {
     if [[ "$(iventoy-software-args)" == *" -Software"* ]]; then
       if [ "$(listing "$SOFTWARE_DIR")" != "$(listing "$sw")" ]; then
         rm -rf "$sw"; mkdir -p "$sw"; cp -a "$SOFTWARE_DIR"/. "$sw"/
+        SOFTWARE_DIR="$SOFTWARE_DIR" office-config-check | sed -u 's/^/[office] /' >&2
         local mb; mb=$(du -sm "$sw" | cut -f1)
         log "software folder staged for the injection archive (${mb} MB)"
         [ "$mb" -gt 1024 ] && log "WARNING: the software folder is ${mb} MB; WinPE holds the injection archive in memory, so devices with little RAM may fail to boot. Use winget or download links for large installers"

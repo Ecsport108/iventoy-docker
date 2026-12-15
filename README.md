@@ -2,7 +2,7 @@
 
 # WIMguardium
 
-Network installs of Windows 11 with **Secure Boot on**, using only Microsoft's own signed boot files. There's no shim and no key to enroll, and nothing changes on the device. Built and tested for **Unraid**; it should run on any Linux Docker host.
+Network installs of Windows 11 with **Secure Boot on**, using only Microsoft's own signed boot files. There's no shim and no key to enroll, and nothing changes on the device. It runs on any Linux Docker host.
 
 **Where it came from.** WIMguardium started as `iventoy-docker`, a hardened container for the iVentoy PXE server. Getting iVentoy to install Windows unattended needed more and more of its own pieces: an ISO builder, driver injection, an answer-file copy, an enrollment package, and a first-logon software stage. Then it turned out a network install with Secure Boot on needs no third-party boot loader at all. Microsoft's own boot manager does the job. So the project grew into its own install server, built around **first-party Secure Boot**. The name is a nod to the levitation charm and to Windows Imaging (`.wim`) files, which it lifts onto devices over the network.
 
@@ -33,20 +33,39 @@ All of it comes from a stock Windows 11 ISO, which the container builds from Mic
 | License | MIT (scripts); dnsmasq, Samba, wimlib and the other tools are unmodified Ubuntu packages under their own licenses |
 | What it boots | Windows installs, from one ISO |
 | Capabilities | 5, all within Docker's default set (Samba switches users per connection); read-only root filesystem; not privileged |
-| Web UI | None: everything is set in the template |
+| Web UI | None: everything is set by environment variables |
 
-## Install on Unraid
+## Install
 
-1. Docker tab → **Add Container** → Template URL:
-   `https://raw.githubusercontent.com/Trelfer/wimguardium/main/unraid/wimguardium.xml`
-2. **Network Type: Custom: br0** (or the interface of your build VLAN) with a **fixed IP outside your DHCP server's pool**. The container must be on the same network segment as the devices: proxy DHCP answers broadcasts.
-3. Check the two paths:
-   - **Appdata** `/mnt/user/appdata/wimguardium`.
-   - **ISO folder** `/mnt/user/isos/wimguardium`, read-write: the container builds `Windows11.iso` there. To serve [your own ISO](#windows-11-iso) instead, put it in the folder.
-4. Apply. The first start downloads Windows from Microsoft and builds the ISO (a multi-GB download; it runs in the background), then copies WinPE and the install image out of it. The log ends with `network boot (proxy DHCP + TFTP) running`.
-5. Network-boot devices once, from the firmware's one-time boot menu (F12 or similar), and keep the disk first in the boot order.
+The container needs:
 
-**Ports** (on the container's own IP): 67, 4011 and 69/udp (proxy DHCP, TFTP), 445/tcp (SMB). **Capabilities:** the template drops all and adds back `NET_BIND_SERVICE` (the ports above), and `SETUID`, `SETGID`, `CHOWN` and `KILL` so the container can run its parts as their own users and stop them. That's less than Docker gives an ordinary container. Not privileged; `no-new-privileges` is set, and the root filesystem is read-only (the template mounts in-memory folders for the little that changes at run time). The proxy DHCP answers come from a small responder of this project's own (`wimguardium-proxydhcp`) on plain UDP sockets, so it needs no network-administration rights (`NET_ADMIN`, `NET_RAW`): dnsmasq's DHCP mode demands those, even for proxy DHCP, so dnsmasq only does TFTP here.
+- **Its own IP address on the network the devices boot on**, outside your DHCP server's pool: a `macvlan` or `ipvlan` network (or your build VLAN's interface) with a fixed IP. Proxy DHCP answers broadcasts, so the container must be on the same network segment as the devices. Not host networking: the container runs its own SMB server on port 445.
+- **Two volumes:** `/config` (settings, your files, the build caches and what is served) and `/iso` (the Windows ISO). `/iso` must be writable by UID 99, GID 100: the container builds `Windows11.iso` there. To serve [your own ISO](#windows-11-iso) instead, put it in the folder.
+
+```
+docker network create -d macvlan -o parent=eth0 \
+  --subnet 192.0.2.0/24 --gateway 192.0.2.1 buildnet
+
+docker run -d --name wimguardium --restart unless-stopped \
+  --network buildnet --ip 192.0.2.250 \
+  --cap-drop=ALL --cap-add=NET_BIND_SERVICE --cap-add=SETUID --cap-add=SETGID \
+  --cap-add=CHOWN --cap-add=KILL --security-opt=no-new-privileges \
+  --read-only --tmpfs /run --tmpfs /tmp \
+  --tmpfs /var/lib/samba --tmpfs /var/cache/samba --tmpfs /var/log/samba \
+  -v /path/to/wimguardium/config:/config \
+  -v /path/to/wimguardium/iso:/iso \
+  ghcr.io/trelfer/wimguardium:latest
+```
+
+Settings are environment variables (`-e NAME=value`), described in the sections below. The first start downloads Windows from Microsoft and builds the ISO (a multi-GB download; it runs in the background), then copies WinPE and the install image out of it. The log ends with `network boot (proxy DHCP + TFTP) running`.
+
+Network-boot devices once, from the firmware's one-time boot menu (F12 or similar), and keep the disk first in the boot order.
+
+### Unraid
+
+WIMguardium was built on Unraid and has a ready template: Docker tab → **Add Container** → Template URL `https://raw.githubusercontent.com/Trelfer/wimguardium/main/unraid/wimguardium.xml`. Set **Network Type** to **Custom** with your build network's interface and a fixed IP, check the two paths, and apply. The template carries the security options above.
+
+**Ports** (on the container's own IP): 67, 4011 and 69/udp (proxy DHCP, TFTP), 445/tcp (SMB). **Capabilities:** drop all and add back `NET_BIND_SERVICE` (the ports above), and `SETUID`, `SETGID`, `CHOWN` and `KILL` so the container can run its parts as their own users and stop them. That's less than Docker gives an ordinary container. Not privileged; `no-new-privileges` is set, and the root filesystem is read-only (in-memory folders hold the little that changes at run time). The proxy DHCP answers come from a small responder of this project's own (`wimguardium-proxydhcp`) on plain UDP sockets, so it needs no network-administration rights (`NET_ADMIN`, `NET_RAW`): dnsmasq's DHCP mode demands those, even for proxy DHCP, so dnsmasq only does TFTP here.
 
 ## Boot managers and Secure Boot certificates
 
@@ -85,7 +104,7 @@ Then just network-boot the device again. If it refuses both, its Secure Boot key
 - **Other answer files** run through Windows Setup, which installs from the share. (A network-booted WinPE makes Setup look for a Windows Deployment Services server; the container clears the boot information it reads that from, once the share is connected, so Setup runs as it does from a USB stick. Setup carries the drivers WinPE loaded into the new Windows; not yet confirmed on Intel VMD hardware.)
 - **No answer file:** Windows Setup runs interactively, installing from the share.
 
-The answer file is `autounattend.xml` in the appdata `autoinstall/` folder, or generated from your [Schneegans link](#answer-file-from-a-schneegans-generator-link). It picks the Windows edition to install from the ISO. It is served as a copy with two additions: the [software stage's](#software-at-first-logon) first-logon command and the [firmware-installer block](#software-installs-from-firmware). Your file is never changed. Your answer file usually holds a local admin password, so keep it in appdata and out of any repository.
+The answer file is `autounattend.xml` in `/config/autoinstall/`, or generated from your [Schneegans link](#answer-file-from-a-schneegans-generator-link). It picks the Windows edition to install from the ISO. It is served as a copy with two additions: the [software stage's](#software-at-first-logon) first-logon command and the [firmware-installer block](#software-installs-from-firmware). Your file is never changed. Your answer file usually holds a local admin password, so keep it in appdata and out of any repository.
 
 ### Answer file from a Schneegans generator link
 
@@ -113,7 +132,7 @@ The ISO carries every edition of its media, and your answer file picks the one t
 **Your own ISO.** Put any Windows 11 ISO of your own in the ISO folder and the container serves it instead; the builder stays idle while it's there (and the folder may then be read-only). The builder recognizes its own ISO by the `Windows11.iso.built` record beside it, so any other `.iso` is yours. Keep only one of your own in the folder. Remove it to go back to the built one.
 
 Notes:
-- The ISO folder must be writable by user 99 for the builder (Unraid's `isos` share normally is).
+- `/iso` must be writable by UID 99 for the builder.
 - The first build downloads a multi-GB ESD and takes a while; it runs in the background, and the container starts serving as soon as the ISO exists.
 - The ISO is UDF + ISO 9660, like Microsoft's own media, so `sources/install.wim` stays one file even past 4 GiB. After packaging, the builder reads `install.wim` back out of the ISO and checks its hash.
 - It relies on Microsoft's Windows Update catalog, which isn't a documented interface. If a build fails, the current ISO stays and the log says why.
@@ -133,7 +152,7 @@ For each Intel generation it covers, it resolves that generation's *current* dri
 
 WinPE loads every staged driver but only the one matching the booting machine binds, so stacking all generations is safe. VMD exists only on 11th-Gen-and-newer; the 8th–11th-Gen packages are the older SATA-RAID driver, relevant only if that firmware is in RAID mode. The pull relies on Intel's download redirect and the packing of `SetupRST.exe`, neither of them documented. If either changes, the build fails safe: it logs and keeps the last good set.
 
-**Custom content** goes in the appdata folder `injection/custom/`:
+**Custom content** goes in `/config/injection/custom/`:
 - `$WinPEDriver$\<name>\`: extra drivers for WinPE (see below).
 - Anything else, e.g. `$OEM$\$$\Setup\Scripts\enroll.ppkg` (or let the [enrollment package option](#optional-entra-enrollment-package) manage that one), is served from the install share for `pe.cmd` to copy into the new Windows.
 
@@ -168,7 +187,7 @@ You only sign in again if the stored sign-in is revoked: the account's password 
 **Good to know.**
 
 - **Each renewal creates a new `package_<id>@yourdomain` account** in Entra (about four a year), and devices joined with that package are registered to it. The enrollment account can't delete users, so tidy up old `package_*` accounts by hand once no build still uses them. They're harmless if left.
-- **Secrets on disk:** the stored sign-in lives in `/config/provisioning/` (mode 700) and is included in your appdata backups. It can only create bulk tokens and join devices, not administer the tenant, which is why Global Admins are refused. The package itself carries the bulk token, so any device that can network-boot from the container can read it (see [Security](#security)).
+- **Secrets on disk:** the stored sign-in lives in `/config/provisioning/` (mode 700) and is included in your backups of `/config`. It can only create bulk tokens and join devices, not administer the tenant, which is why Global Admins are refused. The package itself carries the bulk token, so any device that can network-boot from the container can read it (see [Security](#security)).
 - **How the package is built:** a `.ppkg` is a WIM. The container fills a byte-exact copy of what Windows Configuration Designer writes for *Accounts → Azure (Authority + BPRT)* and packs it with `wimlib`. Nothing else is in the package: no device name, accounts or OOBE settings.
 - If you'd rather place your own `enroll.ppkg` under `injection/custom/`, leave this off. With it on, the managed package replaces a hand-placed one (the log notes it).
 
@@ -235,7 +254,7 @@ The foundation most software expects, so its installers don't stop to fetch prer
 
 ### Your software
 
-The appdata folder's `software/` subfolder (`/config/software`) is where you add anything the stage doesn't cover. On first start the container creates `software.txt` there with commented examples. It installs nothing until you uncomment or add a line (a `#` at the start of a line or after a space begins a comment):
+`/config/software` is where you add anything the stage doesn't cover. On first start the container creates `software.txt` there with commented examples. It installs nothing until you uncomment or add a line (a `#` at the start of a line or after a space begins a comment):
 
 ```
 winget:7zip.7zip                               # winget package: the current version every build
@@ -276,13 +295,13 @@ Many motherboards and some laptops carry a program in their firmware that Window
 
 ## Updates
 
-The container is a thin **orchestrator**: the image holds scripts and standard Ubuntu packages, and no Windows media. Anything that changes with Windows releases (the ISO, Intel drivers, the answer file, the enrollment token) is fetched or renewed by the container itself. The image on `ghcr.io` is rebuilt weekly with current Ubuntu packages; update it the usual Unraid way (Docker tab "apply update", the Auto Update plugin, or Appdata Backup).
+The container is a thin **orchestrator**: the image holds scripts and standard Ubuntu packages, and no Windows media. Anything that changes with Windows releases (the ISO, Intel drivers, the answer file, the enrollment token) is fetched or renewed by the container itself. The image on `ghcr.io` is rebuilt weekly with current Ubuntu packages; pull `:latest` and recreate the container to update it, by hand or with your usual update tool.
 
 `AUTO_UPDATE_SCHEDULE` controls when the container checks for a newer Windows ISO, Intel drivers, answer file and enrollment token:
 
 | Value | Behavior |
 |---|---|
-| *(empty, default)* | Check once at container start. Ideal if the container restarts nightly (e.g. Appdata Backup) |
+| *(empty, default)* | Check once at container start. Ideal if the container restarts nightly (e.g. for a backup job) |
 | `0030` (an `HHMM` time) | Check at start **and** daily at that local time (here 12:30 AM). For containers that stay up for weeks |
 
 Every check is a no-op when nothing is newer, so it's safe to run often. Whatever is newer reaches your next builds as soon as it's fetched.
@@ -292,7 +311,7 @@ Every check is a no-op when nothing is newer, so it's safe to run often. Whateve
 - The share is **read-only**, for one user (`pxe`) with a random password generated on first start (`/config/.smb-password`). WinPE carries that password, so **any device that can network-boot from the container can read the share**: the answer file (with your local admin password) and the enrollment package. That's the same exposure as any network install server. Keep the container on a build network, and remember the enrollment token's 90-day life.
 - The share answers only the container's own subnet (the one proxy DHCP reaches), speaks SMB 3 only and requires signing; no guest or anonymous access.
 - Nothing is served beyond the install: no web UI, no other shares.
-- **Least privilege inside the container.** Only a small supervisor and Samba (which switches to the share's user per connection) run as root. Everything that downloads, unpacks or writes `/config` runs as `nobody:users` (99:100, Unraid's usual owner for appdata), and so does the log watcher. The proxy DHCP responder and dnsmasq bind their ports and then run as `nobody`. On start the container gives `/config` files to 99:100.
+- **Least privilege inside the container.** Only a small supervisor and Samba (which switches to the share's user per connection) run as root. Everything that downloads, unpacks or writes `/config` runs as UID 99, GID 100, and so does the log watcher. The proxy DHCP responder and dnsmasq bind their ports and then run as `nobody`. On start the container gives `/config` files to 99:100.
 
 ## Volumes
 

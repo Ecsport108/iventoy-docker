@@ -46,8 +46,7 @@ log() { echo "[wimguardium] $*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
 # Least privilege: everything that downloads, unpacks or writes /config runs as an
-# unprivileged user (Unraid's nobody:users, 99:100, so appdata files are owned the Unraid
-# way). Root only supervises and starts the network services, which drop root themselves.
+# unprivileged user (99:100). Root only supervises and starts the network services, which drop root themselves.
 BUILDER_UID=99 BUILDER_GID=100
 RUN_DIR=/run/wimguardium
 SELF=/usr/local/bin/wimguardium-entrypoint
@@ -207,7 +206,7 @@ build_autounattend_once() {
   [ -n "${AUTOUNATTEND_URL:-}" ] || return 0
   (
     flock -n 200 || exit 0
-    # Unraid templates can hold the link XML-escaped more than once. (The "\&" matters: in
+    # Container templates can hold the link XML-escaped more than once. (The "\&" matters: in
     # bash 5.2 a bare & in the replacement stands for the matched text.)
     url="$AUTOUNATTEND_URL"; for _ in 1 2 3; do url="${url//&amp;/\&}"; done
     out="$AUTOINSTALL_DIR/autounattend.xml"
@@ -327,7 +326,7 @@ rm -f "$RUN_DIR/staged"   # set again by the first staging pass of this start
 find "$CONFIG" -xdev \! -user "$BUILDER_UID" -exec chown -h "$BUILDER_UID:$BUILDER_GID" {} + 2>/dev/null \
   || log "WARNING: could not give every file in $CONFIG to user $BUILDER_UID"
 if [ -z "$(user_isos)" ] && ! as_builder test -w "$ISO_DIR"; then
-  log "WARNING: the ISO folder is not writable by user $BUILDER_UID (Unraid's nobody); the Windows ISO builder cannot save there"
+  log "WARNING: the ISO folder is not writable by user $BUILDER_UID; the Windows ISO builder cannot save there"
 fi
 
 as_builder "$SELF" --builders &

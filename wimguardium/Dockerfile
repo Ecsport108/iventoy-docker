@@ -16,7 +16,7 @@ RUN apt-get update \
       wimtools cabextract xmlstarlet xorriso genisoimage openssl osslsigncode \
       p7zip-full zip unzip jq rsync libwin-hivex-perl libhivex-bin \
  && rm -rf /var/lib/apt/lists/*
-# Accounts: wimguardium (99:100, Unraid's nobody:users) runs the builders and owns /config;
+# Accounts: wimguardium (99:100) runs the builders and owns /config;
 # pxe is the install share's login (no shell, no home).
 RUN ! getent passwd 99 \
  && useradd -u 99 -g 100 -M -d /config -s /usr/sbin/nologin wimguardium \
@@ -56,7 +56,7 @@ LABEL org.opencontainers.image.title="wimguardium" \
 
 VOLUME ["/config", "/iso"]
 # 67/udp + 4011/udp proxy DHCP, 69/udp TFTP, 445/tcp SMB. Give the container its own
-# address on the network (Unraid: Custom br0 with a fixed IP).
+# address on the network (a macvlan or ipvlan network with a fixed IP).
 EXPOSE 67/udp 69/udp 4011/udp 445/tcp
 
 # Healthy once serving: proxy DHCP, dnsmasq and smbd all running (before the first ISO is ready there

@@ -2,9 +2,9 @@
 
 # WIMguardium
 
-Network installs of Windows 11 with **Secure Boot on**, using only Microsoft's own signed boot files. There's no shim and no key to enroll, and nothing changes on the device. It runs on any Linux Docker host.
+A containerized approach to network installs of Windows 11 that prioritizes automation and security. It uses Microsoft's own signed boot files, making it a first-party Secure Boot solution that needs no changes to out-of-the-box firmware settings (other than enabling PXE itself).
 
-**Where it came from.** WIMguardium started as `iventoy-docker`, a hardened container for the iVentoy PXE server. Getting iVentoy to install Windows unattended needed more and more of its own pieces: an ISO builder, driver injection, an answer-file copy, an enrollment package, and a first-logon software stage. Then it turned out a network install with Secure Boot on needs no third-party boot loader at all. Microsoft's own boot manager does the job. So the project grew into its own install server, built around **first-party Secure Boot**. The name is a nod to the levitation charm and to Windows Imaging (`.wim`) files, which it lifts onto devices over the network.
+**Where it came from.** WIMguardium started as a simple iVentoy wrapper with bolted-on QoL features for unattended Windows installs. However, network installs of Windows don't need a third-party boot loader: Microsoft's own boot manager can do the job when it's staged properly. As the scope grew, and the focus shifted to compatibility and security, it became clear that a dedicated solution was warranted. So the project grew into its own install server. The name is a nod to the levitation charm and to Windows Imaging (`.wim`) files, which it lifts onto devices over the network.
 
 ## How it works
 

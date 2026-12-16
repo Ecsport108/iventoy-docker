@@ -22,6 +22,7 @@
 #                                      boot (FALLBACK_EXPIRY_DAYS later it is tried again)
 #   FALLBACK_EXPIRY_DAYS  30
 #   AUTO_UPDATE_SCHEDULE  ""        -> HHMM: also re-check everything daily at that time
+#   PUID, PGID            99, 100   -> the user and group that own /config and the built ISO
 #   AUTOUNATTEND_URL, WINDOWS_ISO_TYPE, WINDOWS_ISO_LANG, PROVISIONING_PACKAGE,
 #   OEM_DRIVERS, CHIP_DRIVERS, RUNTIMES  -> see the README
 #
@@ -46,8 +47,9 @@ log() { echo "[wimguardium] $*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
 # Least privilege: everything that downloads, unpacks or writes /config runs as an
-# unprivileged user (99:100). Root only supervises and starts the network services, which drop root themselves.
-BUILDER_UID=99 BUILDER_GID=100
+# unprivileged user, PUID:PGID (default 99:100). Root only supervises and starts the
+# network services, which drop root themselves.
+BUILDER_UID="${PUID:-99}" BUILDER_GID="${PGID:-100}"
 RUN_DIR=/run/wimguardium
 SELF=/usr/local/bin/wimguardium-entrypoint
 as_builder() { setpriv --reuid="$BUILDER_UID" --regid="$BUILDER_GID" --clear-groups -- env HOME=/tmp "$@"; }
@@ -319,12 +321,23 @@ esac
 
 # ---------------------------------------------------------------- main (root)
 [ "$(id -u)" = 0 ] || die "start the container as root (the default): it runs its own parts unprivileged"
+# Not root, and not an account the network services run as (they must not write /config).
+[[ "$BUILDER_UID" =~ ^[0-9]+$ ]] && [ "$BUILDER_UID" -gt 0 ] || die "PUID='$BUILDER_UID' must be a user ID above 0"
+[[ "$BUILDER_GID" =~ ^[0-9]+$ ]] && [ "$BUILDER_GID" -gt 0 ] || die "PGID='$BUILDER_GID' must be a group ID above 0"
+for a in pxe nobody; do
+  [ "$BUILDER_UID" = "$(id -u "$a")" ] && die "PUID $BUILDER_UID is the container's own $a account; pick another"
+done
+[ "$BUILDER_GID" = "$(getent group nogroup | cut -d: -f3)" ] && die "PGID $BUILDER_GID is the container's own nogroup group; pick another"
 mkdir -p "$RUN_DIR" && chown "$BUILDER_UID:$BUILDER_GID" "$RUN_DIR" || die "cannot set up $RUN_DIR"
 rm -f "$RUN_DIR/staged"   # set again by the first staging pass of this start
-# /config belongs to the builder user.
+# /config belongs to the builder user (again after a PUID or PGID change), and so does the
+# ISO the builder made.
 [ "$(stat -c %u "$CONFIG")" = 0 ] && chmod 0755 "$CONFIG"
-find "$CONFIG" -xdev \! -user "$BUILDER_UID" -exec chown -h "$BUILDER_UID:$BUILDER_GID" {} + 2>/dev/null \
+find "$CONFIG" -xdev \( \! -user "$BUILDER_UID" -o \! -group "$BUILDER_GID" \) -exec chown -h "$BUILDER_UID:$BUILDER_GID" {} + 2>/dev/null \
   || log "WARNING: could not give every file in $CONFIG to user $BUILDER_UID"
+for b in "$ISO_DIR"/*.built; do
+  [ -f "$b" ] && chown -h "$BUILDER_UID:$BUILDER_GID" "$b" "${b%.built}" 2>/dev/null
+done
 if [ -z "$(user_isos)" ] && ! as_builder test -w "$ISO_DIR"; then
   log "WARNING: the ISO folder is not writable by user $BUILDER_UID; the Windows ISO builder cannot save there"
 fi

@@ -16,11 +16,12 @@ RUN apt-get update \
       wimtools cabextract xmlstarlet xorriso genisoimage openssl osslsigncode \
       p7zip-full zip unzip jq rsync libwin-hivex-perl libhivex-bin \
  && rm -rf /var/lib/apt/lists/*
-# Accounts: wimguardium (99:100) runs the builders and owns /config;
-# pxe is the install share's login (no shell, no home).
+# Accounts: wimguardium (99:100, the default PUID:PGID) runs the builders and owns /config;
+# pxe is the install share's login (a system account, clear of the usual host user IDs
+# from 1000 up; no shell, no home).
 RUN ! getent passwd 99 \
  && useradd -u 99 -g 100 -M -d /config -s /usr/sbin/nologin wimguardium \
- && useradd -M -s /usr/sbin/nologin pxe
+ && useradd -r -M -s /usr/sbin/nologin pxe
 
 COPY wimguardium/wimguardium-entrypoint wimguardium/wimguardium-stage wimguardium/wimguardium-watch wimguardium/wimguardium-proxydhcp /usr/local/bin/
 # From shared/: the Windows ISO, injection and enrollment
@@ -42,6 +43,8 @@ ENV SERVER_IP="" \
     PXE_LOG=summary \
     FALLBACK_EXPIRY_DAYS=30 \
     AUTO_UPDATE_SCHEDULE="" \
+    PUID=99 \
+    PGID=100 \
     AUTOUNATTEND_URL="" \
     WINDOWS_ISO_TYPE=consumer \
     WINDOWS_ISO_LANG=en-us \

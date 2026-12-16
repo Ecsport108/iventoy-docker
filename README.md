@@ -40,7 +40,7 @@ All of it comes from a stock Windows 11 ISO, which the container builds from Mic
 The container needs:
 
 - **Its own IP address on the network the devices boot on**, outside your DHCP server's pool: a `macvlan` or `ipvlan` network (or your build VLAN's interface) with a fixed IP. Proxy DHCP answers broadcasts, so the container must be on the same network segment as the devices. Not host networking: the container runs its own SMB server on port 445.
-- **Two volumes:** `/config` (settings, your files, the build caches and what is served) and `/iso` (the Windows ISO). `/iso` must be writable by UID 99, GID 100: the container builds `Windows11.iso` there. To serve [your own ISO](#windows-11-iso) instead, put it in the folder.
+- **Two volumes:** `/config` (settings, your files, the build caches and what is served) and `/iso` (the Windows ISO). `/iso` must be writable by the container's user (`PUID`, below): the container builds `Windows11.iso` there. To serve [your own ISO](#windows-11-iso) instead, put it in the folder.
 
 ```
 docker network create -d macvlan -o parent=eth0 \
@@ -52,10 +52,18 @@ docker run -d --name wimguardium --restart unless-stopped \
   --cap-add=CHOWN --cap-add=KILL --security-opt=no-new-privileges \
   --read-only --tmpfs /run --tmpfs /tmp \
   --tmpfs /var/lib/samba --tmpfs /var/cache/samba --tmpfs /var/log/samba \
+  -e PUID=1000 -e PGID=1000 \
   -v /path/to/wimguardium/config:/config \
   -v /path/to/wimguardium/iso:/iso \
   ghcr.io/trelfer/wimguardium:latest
 ```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PUID` | `99` | User ID that owns the files in `/config` and the built ISO. Set it to your own user (e.g. `1000`) to edit `software.txt` and the other files without `sudo`. `99:100` is `nobody:users` on Unraid |
+| `PGID` | `100` | Group ID for the same files |
+
+The container takes over existing files when you change them. `0` (root) and the IDs of the container's own service accounts are refused.
 
 Settings are environment variables (`-e NAME=value`), described in the sections below. The first start downloads Windows from Microsoft and builds the ISO (a multi-GB download; it runs in the background), then copies WinPE and the install image out of it. The log ends with `network boot (proxy DHCP + TFTP) running`.
 
@@ -132,7 +140,7 @@ The ISO carries every edition of its media, and your answer file picks the one t
 **Your own ISO.** Put any Windows 11 ISO of your own in the ISO folder and the container serves it instead; the builder stays idle while it's there (and the folder may then be read-only). The builder recognizes its own ISO by the `Windows11.iso.built` record beside it, so any other `.iso` is yours. Keep only one of your own in the folder. Remove it to go back to the built one.
 
 Notes:
-- `/iso` must be writable by UID 99 for the builder.
+- `/iso` must be writable by `PUID` for the builder.
 - The first build downloads a multi-GB ESD and takes a while; it runs in the background, and the container starts serving as soon as the ISO exists.
 - The ISO is UDF + ISO 9660, like Microsoft's own media, so `sources/install.wim` stays one file even past 4 GiB. After packaging, the builder reads `install.wim` back out of the ISO and checks its hash.
 - It relies on Microsoft's Windows Update catalog, which isn't a documented interface. If a build fails, the current ISO stays and the log says why.
@@ -311,7 +319,7 @@ Every check is a no-op when nothing is newer, so it's safe to run often. Whateve
 - The share is **read-only**, for one user (`pxe`) with a random password generated on first start (`/config/.smb-password`). WinPE carries that password, so **any device that can network-boot from the container can read the share**: the answer file (with your local admin password) and the enrollment package. That's the same exposure as any network install server. Keep the container on a build network, and remember the enrollment token's 90-day life.
 - The share answers only the container's own subnet (the one proxy DHCP reaches), speaks SMB 3 only and requires signing; no guest or anonymous access.
 - Nothing is served beyond the install: no web UI, no other shares.
-- **Least privilege inside the container.** Only a small supervisor and Samba (which switches to the share's user per connection) run as root. Everything that downloads, unpacks or writes `/config` runs as UID 99, GID 100, and so does the log watcher. The proxy DHCP responder and dnsmasq bind their ports and then run as `nobody`. On start the container gives `/config` files to 99:100.
+- **Least privilege inside the container.** Only a small supervisor and Samba (which switches to the share's user per connection) run as root. Everything that downloads, unpacks or writes `/config` runs as `PUID:PGID` (default 99:100), and so does the log watcher. The proxy DHCP responder and dnsmasq bind their ports and then run as `nobody`. On start the container gives `/config` files, and the ISO it built, to `PUID:PGID`.
 
 ## Volumes
 

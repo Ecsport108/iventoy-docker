@@ -79,9 +79,19 @@ case ${#isos[@]} in
   *) log "several ISOs in the ISO folder; keep only the one to serve"; exit 3 ;;
 esac
 # media_get DEST PATH...: copy files (wildcards allowed) out of the media, keeping their paths.
+# Paths are matched and written in lower case: Microsoft's retail media is lower case, but
+# ADK-built WinPE media (OSDCloud, MakeWinPEMedia) has EFI/Boot/bootx64.efi, Boot/boot.sdi, ...
 media_get(){
-  local dest="$1" p; shift
-  if [ -n "$iso" ]; then 7z x -y -bso0 -bse0 -bsp0 -o"$dest" "$iso" "$@" >/dev/null 2>&1
+  local dest="$1" p f l; shift
+  if [ -n "$iso" ]; then
+    7z x -y -ssc- -bso0 -bse0 -bsp0 -o"$dest.x" "$iso" "$@" >/dev/null 2>&1
+    if [ -d "$dest.x" ]; then
+      (cd "$dest.x" && find . -type f) | while IFS= read -r f; do
+        l=$(printf '%s' "$f" | tr '[:upper:]' '[:lower:]')
+        mkdir -p "$dest/$(dirname "$l")" && mv -f "$dest.x/$f" "$dest/$l"
+      done
+      rm -rf "$dest.x"
+    fi
   else for p in "$@"; do (cd "$MEDIA_DIR" && cp --parents -r $p "$dest/") 2>/dev/null; done; fi
   true
 }

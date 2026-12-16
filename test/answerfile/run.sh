@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Checks shared/answerfile-build against a synthetic Schneegans-like answer file.
+# Checks wimguardium/answerfile-build against a synthetic Schneegans-like answer file.
 #   bash test/answerfile/run.sh      (needs xmlstarlet)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); repo=$(cd "$here/../.." && pwd)
-ab="$repo/shared/answerfile-build"; in="$here/schneegans-like.xml"
+ab="$repo/wimguardium/answerfile-build"; in="$here/schneegans-like.xml"
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 fail(){ echo "FAIL: $*" >&2; exit 1; }
 N='-N u=urn:schemas-microsoft-com:unattend'

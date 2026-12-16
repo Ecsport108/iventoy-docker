@@ -261,7 +261,7 @@ Audio, cameras (and so Windows Hello), graphics, and sometimes touchpad or newer
 3. A **vendor page** read at build time for the current download link (AMD).
 4. A **fixed vendor link**, only as a last resort.
 
-Downloads outside winget and the Store are checked for a valid signature from the expected publisher before they run. The full list, with every package ID and match rule, is [`wimguardium-software.json`](shared/software/wimguardium-software.json); pull requests for more vendors are welcome.
+Downloads outside winget and the Store are checked for a valid signature from the expected publisher before they run. The full list, with every package ID and match rule, is [`wimguardium-software.json`](wimguardium/software/wimguardium-software.json); pull requests for more vendors are welcome.
 
 ### Runtimes
 
@@ -371,13 +371,13 @@ Every check is a no-op when nothing is newer, so it's safe to run often. Whateve
 The image carries no Windows media and no version pins, so there are no build args. From the repository root:
 
 ```
-docker build -f wimguardium/Dockerfile -t wimguardium .
+docker build -t wimguardium .
 ```
 
-| Folder | What's in it |
+| Path | What's in it |
 |---|---|
-| `wimguardium/` | The image: its Dockerfile, the start-up script (`wimguardium-entrypoint`), the serving setup (`wimguardium-stage`), the proxy DHCP responder (`wimguardium-proxydhcp`) and the network-boot log reader (`wimguardium-watch`). |
-| `shared/` | The builders: Windows (`winmedia-build`), drivers and custom files (`winject-build`), enrollment package (`ppkg-build`), the served answer-file copy (`answerfile-build`), and `software/` (the first-logon software stage). |
+| `Dockerfile` | The image. |
+| `wimguardium/` | Everything in it: the start-up script (`wimguardium-entrypoint`), the serving setup (`wimguardium-stage`), the proxy DHCP responder (`wimguardium-proxydhcp`), the network-boot log reader (`wimguardium-watch`), the builders for Windows (`winmedia-build`), drivers and custom files (`winject-build`) and the enrollment package (`ppkg-build`), the served answer-file copy (`answerfile-build`), and `software/` (the first-logon software stage). |
 | `unraid/` | The Unraid template (`wimguardium.xml`). Its URL is fixed, because installed templates update from it. |
 | `test/` | Checks that CI runs. `bash test/answerfile/run.sh` checks `answerfile-build` locally (needs `xmlstarlet`). |
 

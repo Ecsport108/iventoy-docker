@@ -6,7 +6,7 @@
 # The image contains no Windows files: the container downloads them from Microsoft at run
 # time (or reads a stock Windows ISO you supply), and never modifies them.
 #
-# Build from the repository root: docker build -f wimguardium/Dockerfile -t wimguardium .
+# Build from the repository root: docker build -t wimguardium .
 
 FROM ubuntu:24.04
 
@@ -24,13 +24,14 @@ RUN ! getent passwd 99 \
  && useradd -u 99 -g 100 -M -d /config -s /usr/sbin/nologin wimguardium \
  && useradd -r -M -s /usr/sbin/nologin pxe
 
+# The services, the Windows, injection and enrollment package builders, the served
+# answer-file copy and the first-logon software stage.
 COPY wimguardium/wimguardium-entrypoint wimguardium/wimguardium-stage wimguardium/wimguardium-watch wimguardium/wimguardium-proxydhcp /usr/local/bin/
-# From shared/: the Windows, injection and enrollment package builders, the served answer-file copy and the first-logon software stage.
-COPY shared/winmedia-build shared/winject-build shared/ppkg-build shared/answerfile-build \
-     shared/software/wimguardium-software-args shared/software/office-config-check /usr/local/bin/
-COPY shared/ms-root-2011.pem /usr/local/share/winmedia/ms-root-2011.pem
-COPY shared/ppkg-template/ /usr/local/share/ppkg-template/
-COPY shared/software/wimguardium-software.ps1 shared/software/wimguardium-software.json /usr/local/share/wimguardium/
+COPY wimguardium/winmedia-build wimguardium/winject-build wimguardium/ppkg-build wimguardium/answerfile-build \
+     wimguardium/software/wimguardium-software-args wimguardium/software/office-config-check /usr/local/bin/
+COPY wimguardium/ms-root-2011.pem /usr/local/share/winmedia/ms-root-2011.pem
+COPY wimguardium/ppkg-template/ /usr/local/share/ppkg-template/
+COPY wimguardium/software/wimguardium-software.ps1 wimguardium/software/wimguardium-software.json /usr/local/share/wimguardium/
 RUN chmod 0755 /usr/local/bin/wimguardium-entrypoint /usr/local/bin/wimguardium-stage /usr/local/bin/wimguardium-watch /usr/local/bin/wimguardium-proxydhcp \
       /usr/local/bin/winmedia-build /usr/local/bin/winject-build /usr/local/bin/ppkg-build \
       /usr/local/bin/answerfile-build /usr/local/bin/wimguardium-software-args /usr/local/bin/office-config-check

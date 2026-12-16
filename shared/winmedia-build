@@ -1,37 +1,34 @@
 #!/usr/bin/env bash
-# winiso-build -- reconstruct a stock, bootable Windows 11 install ISO from Microsoft's
-# official ESD catalog, entirely in userspace (no mounting, no privileged mode).
+# winmedia-build -- keep the files a network install needs from Microsoft's current Windows 11
+# release, taken from Microsoft's official ESD catalog, entirely in userspace (no mounting, no
+# privileged mode): the UEFI boot files, sources/boot.wim (Windows PE and Windows Setup) and
+# sources/install.wim with every edition of the chosen media, so the answer file picks the
+# edition. All of them are *stock* Microsoft files; nothing in them is changed. You are
+# responsible for your own Windows licensing.
 #
-# Always the release Microsoft currently ships, with every edition of the chosen media, so
-# the answer file picks the edition. Produces *stock* Microsoft media: it does not modify
-# the image; all customisation stays outside the ISO. You are responsible for your own
-# Windows licensing.
-#
-#   winiso-build --out <dir> [options]
+#   winmedia-build --out <dir> [options]
 #
 # Options:
-#   --out DIR        where the finished ISO is placed (atomic move). Required.
-#   --out-name NAME  output basename, no .iso (default: Windows11)
+#   --out DIR        the media folder, replaced whole when a newer build is made. Required.
 #   --media TYPE     consumer (default: Home, Pro, Education and their variants) or
 #                    business (Microsoft's volume media: Enterprise, Pro, Education and
-#                    their variants). Changing it rebuilds the ISO.
+#                    their variants). Changing it rebuilds.
 #   --lang CODE      media language (default: en-us)
-#   --work DIR       scratch dir for download+reconstruction (default: <out>/.winiso-work)
+#   --work DIR       scratch dir for the download (default: <out>.work; same filesystem as --out)
 #   --ms-root PEM    Microsoft Root CA 2011 (verifies the dynamic catalog endpoint)
-#   --force          rebuild even if an up-to-date ISO is already present
-#   --keep-esd       keep the downloaded ESD in --work (default: delete after build)
+#   --force          rebuild even if the media folder is current
+#   --keep-esd       keep the downloaded ESD in --work (default: delete after the build)
 #   --dry-run        resolve + decide only; download/build nothing
 #
-# Deps: curl, cabextract, xmlstarlet, wimlib-imagex (wimtools), genisoimage, xorriso, 7z, sha1sum/sha256sum.
+# <out>/.built records "<release> <build.ubr> <media>" of what the folder holds.
+# Deps: curl, cabextract, xmlstarlet, wimlib-imagex (wimtools), sha1sum/sha256sum.
 set -Eeuo pipefail
 
 # ----------------------------------------------------------------- args
-OUT=""; WORK=""; LANG_CODE="en-us"; FORCE=0; KEEP_ESD=0; DRYRUN=0
-NAME="Windows11"; MSROOT=""; MEDIA="consumer"; ARCH="x64"
+OUT=""; WORK=""; LANG_CODE="en-us"; FORCE=0; KEEP_ESD=0; DRYRUN=0; MSROOT=""; MEDIA="consumer"
 while [ $# -gt 0 ]; do
   case "$1" in
-    --out)      OUT="$2"; shift 2;;
-    --out-name) NAME="$2"; shift 2;;
+    --out)      OUT="${2%/}"; shift 2;;
     --media)    MEDIA="$(echo "$2" | tr '[:upper:]' '[:lower:]')"; shift 2;;
     --lang)     LANG_CODE="$(echo "$2" | tr '[:upper:]' '[:lower:]')"; shift 2;;
     --work)     WORK="$2"; shift 2;;
@@ -42,8 +39,7 @@ while [ $# -gt 0 ]; do
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
-NAME=$(echo "$NAME" | sed 's/\.iso$//I')   # tolerate a .iso suffix in the value
-MSROOT="${MSROOT:-/usr/local/share/winiso/ms-root-2011.pem}"
+MSROOT="${MSROOT:-/usr/local/share/winmedia/ms-root-2011.pem}"
 
 # The dynamic Windows Update catalog endpoint (fe3.delivery.mp.microsoft.com) is secured
 # by Microsoft's PRIVATE update PKI, which chains to "Microsoft Root Certificate Authority
@@ -57,18 +53,18 @@ resolve_ms_root(){
   [ "$fp" = "$MSROOT_PIN" ] || return 1
   echo "$MSROOT"
 }
-[ -n "$OUT" ] || { echo "usage: winiso-build --out <dir> [--media consumer|business]" >&2; exit 2; }
+[ -n "$OUT" ] || { echo "usage: winmedia-build --out <dir> [--media consumer|business]" >&2; exit 2; }
 case "$MEDIA" in
   consumer) CHANNEL="CLIENTCONSUMER_RET";;
   business) CHANNEL="CLIENTBUSINESS_VOL";;
   *) echo "unknown --media '$MEDIA' (consumer or business)" >&2; exit 2;;
 esac
-WORK="${WORK:-$OUT/.winiso-work}"
-mkdir -p "$OUT" "$WORK"
+WORK="${WORK:-$OUT.work}"
+mkdir -p "$WORK"
 
 UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0'
-log(){ echo "[winiso $(date -u +%H:%M:%S)] $*"; }
-die(){ echo "[winiso] ERROR: $*" >&2; exit 1; }
+log(){ echo "[winmedia $(date -u +%H:%M:%S)] $*"; }
+die(){ echo "[winmedia] ERROR: $*" >&2; exit 1; }
 
 # Friendly release label from a build major (when the ESD filename lacks an NNhN token).
 release_from_build(){ case "$1" in
@@ -117,73 +113,31 @@ select_rows(){
   | sort -u
 }
 
-# ----------------------------------------------------------------- reconstruct
-# ESD index layout for MCT media (verified at build time, see README):
-#   1 Windows Setup Media (the whole media tree minus sources\boot.wim & install.wim)
-#   2 Microsoft Windows PE      -> boot.wim:1
-#   3 Microsoft Windows Setup   -> boot.wim:2 (the bootable setup environment)
-#   4..N editions               -> install.wim (every one)
-#
-# install.wim is a single file even when it is over 4 GiB: the ISO carries a UDF
-# filesystem (as Microsoft's own media do), so nothing is split. A split install.swm set
-# installs fine but some PXE servers then see only a generic WinPE disc.
-reconstruct(){
-  local esd="$1" stage="$2"
-  rm -rf "$stage"; mkdir -p "$stage"
-  log "applying setup-media (index 1)"
-  wimlib-imagex apply "$esd" 1 "$stage" --no-acls 2>&1 | tail -n1
-
-  log "building sources/boot.wim (PE + Setup)"
-  rm -f "$stage/sources/boot.wim"
+# ----------------------------------------------------------------- the media folder
+# ESD index layout for Microsoft's install media:
+#   1 Windows Setup Media       -> the boot files (efi/, boot/) the network boot uses
+#   2 Microsoft Windows PE      -> sources/boot.wim:1
+#   3 Microsoft Windows Setup   -> sources/boot.wim:2 (the bootable setup environment)
+#   4..N editions               -> sources/install.wim (every one)
+build_media(){
+  local esd="$1" stage="$2" n i
+  rm -rf "$stage"; mkdir -p "$stage/sources"
+  log "boot files (efi, boot)"
+  wimlib-imagex extract "$esd" 1 /efi /boot --dest-dir="$stage" --no-acls >/dev/null \
+    || die "the ESD has no boot files in its setup media"
+  for f in efi/boot/bootx64.efi efi/microsoft/boot/bcd boot/boot.sdi; do
+    [ -f "$stage/$f" ] || die "the ESD's setup media has no $f"
+  done
+  log "sources/boot.wim (Windows PE + Windows Setup)"
   wimlib-imagex export "$esd" 2 "$stage/sources/boot.wim" --compress=LZX --boot 2>&1 | tail -n1
   wimlib-imagex export "$esd" 3 "$stage/sources/boot.wim" --compress=LZX --boot 2>&1 | tail -n1
-
-  rm -f "$stage/sources/install.wim" "$stage/sources"/install*.swm "$stage/sources/install.esd"
-  local n i; n=$(wimlib-imagex info "$esd" | awk -F': *' '/^Image Count/{print $2}')
-  log "building sources/install.wim (every edition: $(wimlib-imagex info "$esd" | awk -F': *' '/^Index/{i=$2} /^Edition ID/ && i>=4 {printf "%s ", $2}'))"
+  n=$(wimlib-imagex info "$esd" | awk -F': *' '/^Image Count/{print $2}')
+  log "sources/install.wim (every edition: $(wimlib-imagex info "$esd" | awk -F': *' '/^Index/{i=$2} /^Edition ID/ && i>=4 {printf "%s ", $2}'))"
   for i in $(seq 4 "$n"); do
     wimlib-imagex export "$esd" "$i" "$stage/sources/install.wim" --compress=LZX 2>&1 | tail -n1
   done
-  log "install.wim: $(( $(stat -c %s "$stage/sources/install.wim") / 1024 / 1024 )) MB"
-}
-
-# Build the bootable ISO. Uses the media's own Microsoft-signed boot images (Secure Boot
-# stays intact). Prefers the no-prompt UEFI image so an unattended network boot never
-# stalls on "Press any key to boot...". UDF + ISO 9660 bridge (like Microsoft's media):
-# genisoimage writes the >4 GiB install.wim whole into UDF (-allow-limited-size); the
-# ISO 9660 view records a truncated size, which Windows ignores (it reads UDF).
-make_iso(){
-  local stage="$1" out="$2" volid="$3"
-  local bios="boot/etfsboot.com" efi
-  if   [ -f "$stage/efi/microsoft/boot/efisys_noprompt.bin" ]; then efi="efi/microsoft/boot/efisys_noprompt.bin"
-  elif [ -f "$stage/efi/microsoft/boot/efisys.bin" ];          then efi="efi/microsoft/boot/efisys.bin"
-  else die "no UEFI boot image (efisys*.bin) in the media"; fi
-  [ -f "$stage/$bios" ] || die "no BIOS boot image ($bios) in the media"
-  log "packaging ISO (UDF; UEFI image: $efi)"
-  genisoimage -quiet -iso-level 3 -udf -allow-limited-size -J -joliet-long -D -N -relaxed-filenames \
-    -V "$volid" \
-    -b "$bios" -no-emul-boot -boot-load-size 8 -boot-info-table -c boot/boot.cat \
-    -eltorito-alt-boot -e "$efi" -no-emul-boot \
-    -o "$out" "$stage" 2>&1 | grep -v 'allow-limited-size' | tail -n3 || true
-  [ -s "$out" ] || die "genisoimage produced no ISO"
-}
-
-validate_iso(){
-  local iso="$1" stage="$2"
-  local toc; toc=$(xorriso -indev "$iso" -report_el_torito plain 2>/dev/null || true)
-  grep -qE 'El Torito boot img .* BIOS ' <<< "$toc" || die "ISO has no BIOS El Torito boot entry"
-  grep -qE 'El Torito boot img .* UEFI ' <<< "$toc" || die "ISO has no UEFI El Torito boot entry"
-  # (here-strings, not pipes: grep -q exits early and would fail a pipeline under pipefail)
-  local listing; listing=$(7z l -tudf "$iso" 2>/dev/null || true)
-  grep -q '^Type = Udf' <<< "$listing" || die "ISO has no UDF filesystem"
-  xorriso -indev "$iso" -find /sources/boot.wim >/dev/null 2>&1 || die "ISO has no boot.wim"
-  # Read install.wim back out of the UDF view and compare it with what we packed:
-  # proves the >4 GiB file is whole on the disc, not just listed.
-  log "verifying install.wim inside the ISO"
-  local want got
-  want=$(sha256sum "$stage/sources/install.wim" | cut -d' ' -f1)
-  got=$(7z x -so "$iso" sources/install.wim 2>/dev/null | sha256sum | cut -d' ' -f1)
-  [ "$want" = "$got" ] || die "install.wim in the ISO does not match the staged copy"
+  wimlib-imagex verify "$stage/sources/install.wim" >/dev/null 2>&1 || die "install.wim does not verify"
+  log "install.wim: $(( $(stat -c %s "$stage/sources/install.wim") / 1048576 )) MB"
 }
 
 # ----------------------------------------------------------------- main
@@ -200,14 +154,12 @@ BU=$(echo "$FILE" | grep -oE '^[0-9]+\.[0-9]+'); MAJ=${BU%.*}
 REL=$(echo "$FILE" | grep -oiE '[0-9]{2}h[0-9]' | head -n1 | tr 'a-z' 'A-Z'); REL=${REL:-$(release_from_build "$MAJ")}
 log "catalog offers: $FILE  (release $REL, build $BU, $((SIZE/1024/1024)) MB); media: $MEDIA ($CHANNEL)"
 
-ISO="$OUT/${NAME}.iso"
-SIDE="$ISO.built"   # records "<release> <build.ubr> <media>" that produced the current file
-if [ -f "$ISO" ] && [ "$FORCE" = 0 ]; then
-  read -r have_rel have_bu have_media < "$SIDE" 2>/dev/null || { have_rel=""; have_bu=""; have_media=""; }
-  if [ "$have_bu" = "$BU" ] && [ "$have_media" = "$MEDIA" ]; then log "$REL already current (build $BU, $MEDIA media)"; exit 0; fi
-  log "present ISO: build ${have_bu:-unknown}, ${have_media:-unknown} media; building $BU $MEDIA"
+if [ -f "$OUT/.built" ] && [ "$FORCE" = 0 ]; then
+  read -r have_rel have_bu have_media < "$OUT/.built" || true
+  if [ "${have_bu:-}" = "$BU" ] && [ "${have_media:-}" = "$MEDIA" ]; then log "$REL already current (build $BU, $MEDIA media)"; exit 0; fi
+  log "present: build ${have_bu:-unknown}, ${have_media:-unknown} media; building $BU $MEDIA"
 fi
-[ "$DRYRUN" = 0 ] || { log "dry-run: would build $REL $BU -> $ISO"; exit 0; }
+[ "$DRYRUN" = 0 ] || { log "dry-run: would build $REL $BU -> $OUT"; exit 0; }
 
 # Download + verify.
 # verify_esd: 0 if $1 matches the catalog hash (or no hash was published), else 1.
@@ -234,15 +186,11 @@ else
   [ "$dl_ok" = 1 ] || die "ESD download failed hash verification after 3 attempts"
 fi
 
-STAGE="$WORK/stage"
-reconstruct "$ESD" "$STAGE"
-TMPISO="$WORK/.$REL.building.iso"
-make_iso "$STAGE" "$TMPISO" "WIN11_${REL}_${ARCH}"
-validate_iso "$TMPISO" "$STAGE"
-
-mv -f "$TMPISO" "$ISO"            # rename replaces the dir entry; in-flight clients keep the old inode
-echo "$REL $BU $MEDIA" > "$SIDE"
-log "done: $ISO  (release $REL, build $BU, $MEDIA media, $(du -h "$ISO" | cut -f1))"
-
-rm -rf "$STAGE"
+STAGE="$WORK/media"
+build_media "$ESD" "$STAGE"
+echo "$REL $BU $MEDIA" > "$STAGE/.built"
+# Swap the folder in whole. (Files the server already serves stay readable: it links them.)
+rm -rf "$OUT.old"; [ -d "$OUT" ] && mv "$OUT" "$OUT.old"
+mv "$STAGE" "$OUT"; rm -rf "$OUT.old"
+log "done: $OUT  (release $REL, build $BU, $MEDIA media, $(du -sh "$OUT" | cut -f1))"
 [ "$KEEP_ESD" = 1 ] || rm -f "$ESD"

@@ -10,28 +10,29 @@ Network installs of Windows 11 with **Secure Boot on**, using only Microsoft's o
 
 1. A device network-boots (UEFI). The container answers as **proxy DHCP**: your existing DHCP server still hands out the address, and the container only adds "boot `bootmgfw.efi` from me". It hands out no addresses.
 2. The device downloads **Microsoft's Windows boot manager** over TFTP. Its firmware checks the signature against its own Secure Boot keys, exactly as it does for Windows on its disk.
-3. The boot manager loads **WinPE** (the Windows Setup environment from the ISO) over TFTP, along with the drivers WinPE needs.
-4. WinPE connects to the container's **SMB share** and installs Windows from the ISO's `install.wim`, with your answer file, drivers and first-logon payload.
+3. The boot manager loads **WinPE** (the Windows Setup environment) over TFTP, along with the drivers WinPE needs.
+4. WinPE connects to the container's **SMB share** and installs Windows from its `install.wim`, with your answer file, drivers and first-logon payload.
 
-All of it comes from a stock Windows 11 ISO, which the container builds from Microsoft's own catalog and keeps current (or one you supply). Files are copied out of the ISO; the ISO itself is never changed.
+All of it comes from stock Windows 11 files that the container downloads from Microsoft and keeps current, or from an ISO you supply. Microsoft's files are never changed.
 
 ## Features
 
 - **First-party Secure Boot.** Devices boot Microsoft-signed files only. Both the 2023- and the 2011-signed boot manager are served, and devices that refuse one can get the other automatically. See [Boot managers](#boot-managers-and-secure-boot-certificates).
 - **Menu or zero-touch.** A device shows one *Install Windows* entry and waits for Enter, or installs straight away on a build network. See [Menu or zero-touch](#menu-or-zero-touch).
 - **Your answer file, or a generator link.** Use any `autounattend.xml`, or paste a Schneegans generator link and the container generates and refreshes the file. See [The install](#the-install).
-- **Current Windows 11 ISO.** The container builds the current Windows 11 release from Microsoft's catalog, with every edition of the consumer or the business (Enterprise) media, so your answer file picks the edition. Drop in your own ISO to use it instead. See [Windows 11 ISO](#windows-11-iso).
+- **Current Windows 11.** The container downloads the current Windows 11 release from Microsoft, with every edition of the consumer or the business (Enterprise) media, so your answer file picks the edition. See [Windows 11](#windows-11).
+- **Bring your own ISO.** Serve a Windows ISO of your own instead, or a WinPE with its own deployment, such as one built with [OSDCloud](#example-osdcloud). See [Your own ISO](#your-own-iso).
 - **Storage drivers for WinPE.** The current Intel RST/VMD drivers come straight from Intel, so WinPE sees NVMe disks on modern Intel machines. Add your own WinPE drivers (e.g. for a dock's network adapter) and files for the new Windows. See [Drivers for WinPE and custom files](#drivers-for-winpe-and-custom-files).
 - **Entra enrollment package (optional).** A bulk-enrollment `enroll.ppkg` that joins each device to Entra ID and Intune, renewed automatically. See [Entra enrollment package](#optional-entra-enrollment-package).
 - **Software at first logon.** Drivers (Windows Update, then the manufacturer's business tool), runtimes, and your own software, including Microsoft 365 Apps, all installed during the build for all users. See [Software at first logon](#software-at-first-logon).
 - **No vendor software from the firmware.** Programs that the firmware pushes into Windows (WPBT) are blocked. See [Software installs from firmware](#software-installs-from-firmware).
-- **Always current.** The ISO, Intel drivers, answer file and enrollment token are checked at each start (or daily) and renewed when there's something newer. See [Updates](#updates).
+- **Always current.** Windows, Intel drivers, answer file and enrollment token are checked at each start (or daily) and renewed when there's something newer. See [Updates](#updates).
 
 | | |
 |---|---|
 | Secure Boot | On, with Microsoft-signed files only: no shim, no key enrollment |
 | License | MIT (scripts); dnsmasq, Samba, wimlib and the other tools are unmodified Ubuntu packages under their own licenses |
-| What it boots | Windows installs, from one ISO |
+| What it boots | Windows installs: Microsoft's current release, or your ISO (including WinPE-based tools such as OSDCloud) |
 | Capabilities | 5, all within Docker's default set (Samba switches users per connection); read-only root filesystem; not privileged |
 | Web UI | None: everything is set by environment variables |
 
@@ -40,7 +41,7 @@ All of it comes from a stock Windows 11 ISO, which the container builds from Mic
 The container needs:
 
 - **Its own IP address on the network the devices boot on**, outside your DHCP server's pool: a `macvlan` or `ipvlan` network (or your build VLAN's interface) with a fixed IP. Proxy DHCP answers broadcasts, so the container must be on the same network segment as the devices. Not host networking: the container runs its own SMB server on port 445.
-- **Two volumes:** `/config` (settings, your files, the build caches and what is served) and `/iso` (the Windows ISO). `/iso` must be writable by the container's user (`PUID`, below): the container builds `Windows11.iso` there. To serve [your own ISO](#windows-11-iso) instead, put it in the folder.
+- **Volumes:** `/config` (settings, your files, the Windows files, the build caches and what is served; allow about 25 GB) and, optionally, `/iso` for [your own ISO](#your-own-iso) (read-only is fine).
 
 ```
 docker network create -d macvlan -o parent=eth0 \
@@ -54,18 +55,18 @@ docker run -d --name wimguardium --restart unless-stopped \
   --tmpfs /var/lib/samba --tmpfs /var/cache/samba --tmpfs /var/log/samba \
   -e PUID=1000 -e PGID=1000 \
   -v /path/to/wimguardium/config:/config \
-  -v /path/to/wimguardium/iso:/iso \
+  -v /path/to/wimguardium/iso:/iso:ro \
   ghcr.io/trelfer/wimguardium:latest
 ```
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PUID` | `99` | User ID that owns the files in `/config` and the built ISO. Set it to your own user (e.g. `1000`) to edit `software.txt` and the other files without `sudo`. `99:100` is `nobody:users` on Unraid |
+| `PUID` | `99` | User ID that owns the files in `/config`. Set it to your own user (e.g. `1000`) to edit `software.txt` and the other files without `sudo`. `99:100` is `nobody:users` on Unraid |
 | `PGID` | `100` | Group ID for the same files |
 
 The container takes over existing files when you change them. `0` (root) and the IDs of the container's own service accounts are refused.
 
-Settings are environment variables (`-e NAME=value`), described in the sections below. The first start downloads Windows from Microsoft and builds the ISO (a multi-GB download; it runs in the background), then copies WinPE and the install image out of it. The log ends with `network boot (proxy DHCP + TFTP) running`.
+Settings are environment variables (`-e NAME=value`), described in the sections below. The first start downloads Windows from Microsoft (about 6 GB, in the background) and then serves it. The log ends with `network boot (proxy DHCP + TFTP) running`.
 
 Network-boot devices once, from the firmware's one-time boot menu (F12 or similar), and keep the disk first in the boot order.
 
@@ -79,7 +80,7 @@ WIMguardium was built on Unraid and has a ready template: Docker tab → **Add C
 
 Windows boot managers are signed with one of two Microsoft certificates. Microsoft's 2011 Secure Boot certificates expire in 2026, so newer devices (and older ones after a firmware or Windows update) trust the **2023** certificate, while some older devices still trust only **2011**. A device that doesn't trust the signature refuses the file, shows something like *"Access Denied"*, and moves on to its next boot option.
 
-The ISO carries both, and the container serves both:
+Windows media carries both, and the container serves both:
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -112,7 +113,7 @@ Then just network-boot the device again. If it refuses both, its Secure Boot key
 - **Other answer files** run through Windows Setup, which installs from the share. (A network-booted WinPE makes Setup look for a Windows Deployment Services server; the container clears the boot information it reads that from, once the share is connected, so Setup runs as it does from a USB stick. Setup carries the drivers WinPE loaded into the new Windows; not yet confirmed on Intel VMD hardware.)
 - **No answer file:** Windows Setup runs interactively, installing from the share.
 
-The answer file is `autounattend.xml` in `/config/autoinstall/`, or generated from your [Schneegans link](#answer-file-from-a-schneegans-generator-link). It picks the Windows edition to install from the ISO. It is served as a copy with two additions: the [software stage's](#software-at-first-logon) first-logon command and the [firmware-installer block](#software-installs-from-firmware). Your file is never changed. Your answer file usually holds a local admin password, so keep it in appdata and out of any repository.
+The answer file is `autounattend.xml` in `/config/autoinstall/`, or generated from your [Schneegans link](#answer-file-from-a-schneegans-generator-link). It picks the Windows edition to install. It is served as a copy with two additions: the [software stage's](#software-at-first-logon) first-logon command and the [firmware-installer block](#software-installs-from-firmware). Your file is never changed. Your answer file usually holds a local admin password, so keep it in appdata and out of any repository.
 
 ### Answer file from a Schneegans generator link
 
@@ -124,26 +125,50 @@ If you build your `autounattend.xml` with Christoph Schneegans' [unattend genera
 
 At each update check the container downloads the generator's output for your link (one request, about 66 KB) and compares it with the current file. **It only replaces the file when the output actually differs**, so an unchanged result changes nothing that is served. If the site can't be reached or returns something that isn't an answer file, the current file stays. The generator is actively maintained and tracks new Windows releases, so regenerating picks up its fixes for new Windows builds.
 
-## Windows 11 ISO
+## Windows 11
 
-The container keeps a current, **stock** Windows 11 install ISO in the ISO folder, so you don't download it by hand. Microsoft's catalog only ever serves the *current* release, so there's no release to pick, only which media.
+The container keeps the files a network install needs from the current Windows 11 release, so you don't download anything by hand. Microsoft's catalog only ever serves the *current* release, so there's no release to pick, only which media.
 
-It asks Microsoft's own Windows Update catalog for the current Windows 11 ESD, downloads it, verifies its SHA-256, and reconstructs a bootable ISO entirely in userspace (`wimlib-imagex` + `genisoimage`), keeping the media's own Microsoft-signed boot files. The result is always `/iso/Windows11.iso`, replaced in place when Microsoft ships a newer build. The ISO is *unmodified* Microsoft media; you are responsible for your own Windows licensing.
+It asks Microsoft's own Windows Update catalog for the current Windows 11 ESD, downloads it, verifies its SHA-256, and takes out what the install needs, entirely in userspace with `wimlib`: the UEFI boot files, `boot.wim` (Windows PE and Windows Setup) and `install.wim`. They go to `/config/windows`, which is replaced whole when Microsoft ships a newer build. The files are *unmodified* Microsoft files; you are responsible for your own Windows licensing.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `WINDOWS_ISO_TYPE` | `consumer` | `consumer`: Microsoft's consumer media (Home, Pro, Education, and their N and other variants). `enterprise`: Microsoft's business media (Enterprise, Pro, Education, and their variants). Changing it rebuilds the ISO |
-| `WINDOWS_ISO_LANG` | `en-us` | Media language |
+| `WINDOWS_MEDIA` | `consumer` | `consumer`: Microsoft's consumer media (Home, Pro, Education, and their N and other variants). `enterprise`: Microsoft's business media (Enterprise, Pro, Education, and their variants). Changing it downloads the other media |
+| `WINDOWS_LANG` | `en-us` | Media language |
 
-The ISO carries every edition of its media, and your answer file picks the one to install.
+`install.wim` carries every edition of its media, and your answer file picks the one to install. The share serves it as a link, not a second copy.
 
-**Your own ISO.** Put any Windows 11 ISO of your own in the ISO folder and the container serves it instead; the builder stays idle while it's there (and the folder may then be read-only). The builder recognizes its own ISO by the `Windows11.iso.built` record beside it, so any other `.iso` is yours. Keep only one of your own in the folder. Remove it to go back to the built one.
+The download takes a while the first time (about 6 GB); it runs in the background, and the container starts serving as soon as it's done. It relies on Microsoft's Windows Update catalog, which isn't a documented interface. If a build fails, the current files stay and the log says why.
 
-Notes:
-- `/iso` must be writable by `PUID` for the builder.
-- The first build downloads a multi-GB ESD and takes a while; it runs in the background, and the container starts serving as soon as the ISO exists.
-- The ISO is UDF + ISO 9660, like Microsoft's own media, so `sources/install.wim` stays one file even past 4 GiB. After packaging, the builder reads `install.wim` back out of the ISO and checks its hash.
-- It relies on Microsoft's Windows Update catalog, which isn't a documented interface. If a build fails, the current ISO stays and the log says why.
+Need an ISO for a USB stick? Get it from [Microsoft](https://www.microsoft.com/software-download/windows11): WIMguardium doesn't make ISOs.
+
+## Your own ISO
+
+Put one `.iso` in the `/iso` folder and the container serves it instead of the files it downloads; the Windows download stays idle while it's there. Remove it to go back. Keep only one ISO in the folder. Two kinds work:
+
+- **A Windows install ISO** (with `sources/install.wim`, `.esd` or `.swm`), e.g. one made with your own tools. Everything described here applies to it as to the downloaded files: the answer file, drivers, the enrollment package and the first-logon software stage.
+- **A WinPE with a deployment of its own** (no install image), such as OSDCloud. The container serves its WinPE over the network and lets it run its own startup. It loads your [WinPE drivers](#drivers-for-winpe-and-custom-files) and the Intel storage drivers first, then runs the image's `startnet.cmd` as WinPE would. The image's own tool then decides what happens, so WIMguardium's answer file, first-logon software stage, enrollment package and firmware-installer block don't apply. (A WinPE with its own `winpeshl.ini` is served unchanged, without the extra drivers.)
+
+Network boot itself is the same for both: proxy DHCP, Microsoft's signed boot managers with the [Secure Boot fallback](#boot-managers-and-secure-boot-certificates), and the [menu or zero-touch](#menu-or-zero-touch) start.
+
+### Example: OSDCloud
+
+[OSDCloud](https://www.osdcloud.com) (David Segura / Recast Software) builds a WinPE that downloads Windows from Microsoft and deploys it with the OEM's driver pack, Autopilot settings and more. You don't need it to use WIMguardium, but if you deploy with OSDCloud, WIMguardium can network-boot it with Secure Boot on:
+
+1. Build an OSDCloud ISO the usual way, e.g.
+   ```
+   New-OSDCloudTemplate
+   New-OSDCloudWorkspace -WorkspacePath C:\OSDCloud
+   Edit-OSDCloudWinPE -StartOSDCloudGUI
+   New-OSDCloudISO
+   ```
+2. Put `OSDCloud.iso` (from the workspace folder) in `/iso`. The log shows `serving OSDCloud.iso (its own OSDCloud deployment)`.
+3. Network-boot a device: OSDCloud starts as it does from a USB stick.
+
+Good to know:
+- **Only the WinPE is served.** Content kept *beside* WinPE on OSDCloud media (`OSDCloud\OS`, `OSDCloud\DriverPacks` and the like on a USB stick) isn't reachable over the network, so WinPE needs internet access and downloads Windows and driver packs from their sources. Settings that `Edit-OSDCloudWinPE` puts *inside* WinPE (the workspace's `Config` folder, e.g. Autopilot profiles) work as usual.
+- **OSDCloud does the deployment:** it wipes and partitions the disk, applies Windows, adds drivers, and handles Autopilot, provisioning packages and OOBE its own way. WIMguardium's answer file, software stage, enrollment package and firmware-installer block aren't used.
+- **Zero-touch:** `AUTO_INSTALL=auto` with an OSDCloud image that starts without asking (e.g. `Edit-OSDCloudWinPE -StartOSDCloud '-ZTI'`) wipes the disk of any device that network-boots. Use it only on a build network.
 
 ## Drivers for WinPE and custom files
 
@@ -303,9 +328,9 @@ Many motherboards and some laptops carry a program in their firmware that Window
 
 ## Updates
 
-The container is a thin **orchestrator**: the image holds scripts and standard Ubuntu packages, and no Windows media. Anything that changes with Windows releases (the ISO, Intel drivers, the answer file, the enrollment token) is fetched or renewed by the container itself. The image on `ghcr.io` is rebuilt weekly with current Ubuntu packages; pull `:latest` and recreate the container to update it, by hand or with your usual update tool.
+The container is a thin **orchestrator**: the image holds scripts and standard Ubuntu packages, and no Windows media. Anything that changes with Windows releases (Windows itself, Intel drivers, the answer file, the enrollment token) is fetched or renewed by the container itself. The image on `ghcr.io` is rebuilt weekly with current Ubuntu packages; pull `:latest` and recreate the container to update it, by hand or with your usual update tool.
 
-`AUTO_UPDATE_SCHEDULE` controls when the container checks for a newer Windows ISO, Intel drivers, answer file and enrollment token:
+`AUTO_UPDATE_SCHEDULE` controls when the container checks for a newer Windows build, Intel drivers, answer file and enrollment token:
 
 | Value | Behavior |
 |---|---|
@@ -319,7 +344,7 @@ Every check is a no-op when nothing is newer, so it's safe to run often. Whateve
 - The share is **read-only**, for one user (`pxe`) with a random password generated on first start (`/config/.smb-password`). WinPE carries that password, so **any device that can network-boot from the container can read the share**: the answer file (with your local admin password) and the enrollment package. That's the same exposure as any network install server. Keep the container on a build network, and remember the enrollment token's 90-day life.
 - The share answers only the container's own subnet (the one proxy DHCP reaches), speaks SMB 3 only and requires signing; no guest or anonymous access.
 - Nothing is served beyond the install: no web UI, no other shares.
-- **Least privilege inside the container.** Only a small supervisor and Samba (which switches to the share's user per connection) run as root. Everything that downloads, unpacks or writes `/config` runs as `PUID:PGID` (default 99:100), and so does the log watcher. The proxy DHCP responder and dnsmasq bind their ports and then run as `nobody`. On start the container gives `/config` files, and the ISO it built, to `PUID:PGID`.
+- **Least privilege inside the container.** Only a small supervisor and Samba (which switches to the share's user per connection) run as root. Everything that downloads, unpacks or writes `/config` runs as `PUID:PGID` (default 99:100), and so does the log watcher. The proxy DHCP responder and dnsmasq bind their ports and then run as `nobody`. On start the container gives `/config` files to `PUID:PGID`.
 
 ## Volumes
 
@@ -331,7 +356,8 @@ Every check is a no-op when nothing is newer, so it's safe to run often. Whateve
 | `/config/provisioning` | Enrollment-package state (secret) |
 | `/config/boot-fallback` | Devices given the fallback boot manager automatically |
 | `/config/serve` | What is served (rebuilt as needed): `tftp/`, the `share/`, and the service settings |
-| `/iso` | The Windows ISO: the built `Windows11.iso`, or your own |
+| `/config/windows` | The Windows files the container downloads (`boot.wim`, `install.wim`, boot files) |
+| `/iso` | Optional: your own ISO, served instead |
 
 ## Troubleshooting
 
@@ -351,7 +377,7 @@ docker build -f wimguardium/Dockerfile -t wimguardium .
 | Folder | What's in it |
 |---|---|
 | `wimguardium/` | The image: its Dockerfile, the start-up script (`wimguardium-entrypoint`), the serving setup (`wimguardium-stage`), the proxy DHCP responder (`wimguardium-proxydhcp`) and the network-boot log reader (`wimguardium-watch`). |
-| `shared/` | The builders: Windows ISO (`winiso-build`), drivers and custom files (`winject-build`), enrollment package (`ppkg-build`), the served answer-file copy (`answerfile-build`), and `software/` (the first-logon software stage). |
+| `shared/` | The builders: Windows (`winmedia-build`), drivers and custom files (`winject-build`), enrollment package (`ppkg-build`), the served answer-file copy (`answerfile-build`), and `software/` (the first-logon software stage). |
 | `unraid/` | The Unraid template (`wimguardium.xml`). Its URL is fixed, because installed templates update from it. |
 | `test/` | Checks that CI runs. `bash test/answerfile/run.sh` checks `answerfile-build` locally (needs `xmlstarlet`). |
 

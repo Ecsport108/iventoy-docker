@@ -5,7 +5,7 @@ name: build
 # publishes the image.
 #   on push      -> Dockerfile / script changes
 #   weekly       -> pick up base-image security patches
-#   monthly      -> builder canary (dry-run of the Windows ISO / Intel driver resolve)
+#   monthly      -> builder canary (dry-run of the Windows / Intel driver resolve)
 on:
   schedule:
     - cron: "17 7 * * 0"     # weekly: base-image refresh
@@ -59,11 +59,11 @@ jobs:
             git push
           fi
 
-  # Builder canary. A full Windows ISO build is ~9 GB and too heavy for a
+  # Builder canary. A full Windows build downloads ~6 GB, too heavy for a
   # hosted runner, so this exercises the fragile parts cheaply (dry-run downloads
   # nothing): the pinned MS root, the live Windows Update catalog resolve, and the
   # Intel driver-page resolve. Monitoring only -- it does not gate the image.
-  winiso-canary:
+  winmedia-canary:
     if: github.event_name != 'schedule' || github.event.schedule == '33 8 1 * *'
     runs-on: ubuntu-24.04
     steps:
@@ -73,7 +73,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            wimtools cabextract xmlstarlet xorriso genisoimage openssl curl p7zip-full zip
+            wimtools cabextract xmlstarlet openssl curl p7zip-full zip
 
       - name: Verify the pinned Microsoft Root CA 2011
         run: |
@@ -87,7 +87,7 @@ jobs:
       - name: Dry-run the Windows 11 catalog resolve
         run: |
           set -euo pipefail
-          bash shared/winiso-build \
+          bash shared/winmedia-build \
             --out "$RUNNER_TEMP/out" --work "$RUNNER_TEMP/work" \
             --ms-root shared/ms-root-2011.pem --dry-run 2>&1 | tee "$RUNNER_TEMP/dry.log"
           grep -q "endpoint verified via Microsoft Root CA 2011" "$RUNNER_TEMP/dry.log" \
@@ -100,12 +100,12 @@ jobs:
       - name: Dry-run the business (Enterprise) media resolve
         run: |
           set -euo pipefail
-          bash shared/winiso-build \
+          bash shared/winmedia-build \
             --out "$RUNNER_TEMP/out" --work "$RUNNER_TEMP/work" \
             --ms-root shared/ms-root-2011.pem --media business --dry-run 2>&1 | tee "$RUNNER_TEMP/ent.log"
           grep -q "dry-run: would build" "$RUNNER_TEMP/ent.log" \
             || { echo "::error::no business media in the catalog"; exit 1; }
-          rc=0; bash shared/winiso-build --out "$RUNNER_TEMP/out" --media retail --dry-run || rc=$?
+          rc=0; bash shared/winmedia-build --out "$RUNNER_TEMP/out" --media retail --dry-run || rc=$?
           [ "$rc" -eq 2 ] || { echo "::error::an unknown media type was not rejected (rc=$rc)"; exit 1; }
 
       - name: Dry-run the Intel driver resolve
@@ -129,7 +129,7 @@ jobs:
       - name: Shell syntax
         run: |
           set -euo pipefail
-          for f in shared/winiso-build shared/winject-build shared/ppkg-build shared/answerfile-build \
+          for f in shared/winmedia-build shared/winject-build shared/ppkg-build shared/answerfile-build \
                    shared/software/wimguardium-software-args shared/software/office-config-check \
                    wimguardium/wimguardium-entrypoint wimguardium/wimguardium-stage wimguardium/wimguardium-watch; do
             bash -n "$f" && echo "ok  $f"

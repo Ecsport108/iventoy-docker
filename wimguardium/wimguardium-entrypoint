@@ -2,10 +2,10 @@
 # wimguardium entrypoint -- network installs of Windows with Secure Boot on, served with
 # Microsoft's own signed boot files (no shim, no key enrollment on the device).
 #
-# It keeps a current stock Windows ISO (or yours), your answer file, drivers, enrollment
-# package and first-logon software ready, and serves them:
+# It keeps current stock Windows install files (or your ISO), your answer file, drivers,
+# enrollment package and first-logon software ready, and serves them:
 #   * proxy DHCP (wimguardium-proxydhcp) + TFTP (dnsmasq): the device's firmware loads Microsoft's boot manager,
-#     which loads WinPE (the ISO's Windows Setup PE plus a small start script)
+#     which loads WinPE (Windows Setup's PE plus a small start script)
 #   * an SMB share: WinPE maps it as Z: and installs from it
 # The network's own DHCP server keeps handing out addresses; nothing about it changes.
 #
@@ -22,14 +22,16 @@
 #                                      boot (FALLBACK_EXPIRY_DAYS later it is tried again)
 #   FALLBACK_EXPIRY_DAYS  30
 #   AUTO_UPDATE_SCHEDULE  ""        -> HHMM: also re-check everything daily at that time
-#   PUID, PGID            99, 100   -> the user and group that own /config and the built ISO
-#   AUTOUNATTEND_URL, WINDOWS_ISO_TYPE, WINDOWS_ISO_LANG, PROVISIONING_PACKAGE,
+#   PUID, PGID            99, 100   -> the user and group that own /config
+#   AUTOUNATTEND_URL, WINDOWS_MEDIA, WINDOWS_LANG, PROVISIONING_PACKAGE,
 #   OEM_DRIVERS, CHIP_DRIVERS, RUNTIMES  -> see the README
 #
-# Volumes: /config (settings, answer file, software, served files), /iso (Windows ISO).
+# Volumes: /config (settings, answer file, software, Windows files, served files), /iso
+# (optional: your own ISO, served instead of the built Windows files).
 
 CONFIG=/config
 ISO_DIR=/iso
+MEDIA_DIR="$CONFIG/windows"            # the built Windows files (winmedia-build)
 INJECT_OUT="$CONFIG/injection"
 INJECT_SRC="$CONFIG/injection/custom"
 PROV_DIR="$CONFIG/provisioning"          # sign-in + package state (secrets, mode 700)
@@ -109,26 +111,25 @@ fi
 # early schedule time just after boot) simply skips instead of colliding on the
 # shared work/output dirs. (vars inside the ( ) subshell don't leak, so no local.)
 
-# Your own ISOs: any in the ISO folder the builder did not make (it leaves a .built record
-# beside its own). One of yours is served instead of the built one.
-user_isos() { local f; for f in "$ISO_DIR"/*.[iI][sS][oO]; do [ -f "$f" ] && [ ! -f "$f.built" ] && basename "$f"; done; true; }
-build_iso_once() {
+# Your own ISO: any in the ISO folder, served instead of the built Windows files.
+user_isos() { local f; for f in "$ISO_DIR"/*.[iI][sS][oO]; do [ -f "$f" ] && basename "$f"; done; true; }
+build_media_once() {
   local mine; mine=$(user_isos | paste -sd " ")
-  if [ -n "$mine" ]; then log "serving your ISO ($mine); the Windows ISO builder is idle"; return 0; fi
+  if [ -n "$mine" ]; then log "serving your ISO ($mine); the Windows builder is idle"; return 0; fi
   (
-    flock -n 200 || { log "ISO build already in progress; skipping this pass"; exit 0; }
-    t="${WINDOWS_ISO_TYPE:-consumer}"; t="${t,,}"
+    flock -n 200 || { log "Windows build already in progress; skipping this pass"; exit 0; }
+    t="${WINDOWS_MEDIA:-consumer}"; t="${t,,}"
     case "$t" in
       consumer)   media=consumer ;;
       enterprise) media=business ;;
-      *) log "WARNING: WINDOWS_ISO_TYPE='${WINDOWS_ISO_TYPE}' is not consumer or enterprise; using consumer"; media=consumer ;;
+      *) log "WARNING: WINDOWS_MEDIA='${WINDOWS_MEDIA}' is not consumer or enterprise; using consumer"; media=consumer ;;
     esac
-    args=( --out "$ISO_DIR" --work "$CONFIG/winiso-work" --out-name Windows11 --media "$media" )
-    [ -n "${WINDOWS_ISO_LANG:-}" ] && args+=( --lang "$WINDOWS_ISO_LANG" )
-    log "ISO builder: winiso-build ${args[*]}"
-    /usr/local/bin/winiso-build "${args[@]}" 2>&1 | sed -u 's/^/[winiso] /' \
-      || log "WARNING: Windows ISO build failed; leaving any existing ISO in place"
-  ) 200>"$CONFIG/.winiso-build.lock"
+    args=( --out "$MEDIA_DIR" --work "$CONFIG/winmedia-work" --media "$media" )
+    [ -n "${WINDOWS_LANG:-}" ] && args+=( --lang "$WINDOWS_LANG" )
+    log "Windows builder: winmedia-build ${args[*]}"
+    /usr/local/bin/winmedia-build "${args[@]}" 2>&1 | sed -u 's/^/[winmedia] /' \
+      || log "WARNING: Windows build failed; leaving the current Windows files in place"
+  ) 200>"$CONFIG/.winmedia-build.lock"
 }
 
 prov_on() { local p="${PROVISIONING_PACKAGE:-false}"; [ "${p,,}" = "true" ]; }
@@ -199,7 +200,7 @@ build_inject_once() {
 }
 
 # Quick steps first: the enrollment package (which may show a sign-in code) and the
-# injection archive, then the long Windows ISO build.
+# injection archive, then the long Windows build.
 # Answer file from a Schneegans generator link. The link holds every setting (and the
 # local admin password), so it is never logged. The download is compared with the
 # current file and only replaces it when the generator's output actually differs, so an
@@ -238,12 +239,12 @@ stage_serve() {
   case $? in 0|3) ;; *) log "WARNING: could not update the served files; the previous ones stay in place";; esac
   touch "$RUN_DIR/staged"   # services start after the first pass, never on stale settings
 }
-iso_stamp() { find "$ISO_DIR" -maxdepth 1 -type f -iname '*.iso' -printf '%f %s %T@\n' 2>/dev/null | sort; }
+media_stamp() { cat "$MEDIA_DIR/.built" 2>/dev/null; find "$ISO_DIR" -maxdepth 1 -type f -iname '*.iso' -printf '%f %s %T@\n' 2>/dev/null | sort; }
 run_builders() {
   build_autounattend_once; build_ppkg_once; build_inject_once; stage_software; stage_serve
-  local before; before=$(iso_stamp)
-  build_iso_once
-  [ "$(iso_stamp)" = "$before" ] || stage_serve
+  local before; before=$(media_stamp)
+  build_media_once
+  [ "$(media_stamp)" = "$before" ] || stage_serve
   true
 }
 prov_waiting() { prov_on && [ ! -f "$PROV_DIR/credential.json" ]; }
@@ -330,17 +331,10 @@ done
 [ "$BUILDER_GID" = "$(getent group nogroup | cut -d: -f3)" ] && die "PGID $BUILDER_GID is the container's own nogroup group; pick another"
 mkdir -p "$RUN_DIR" && chown "$BUILDER_UID:$BUILDER_GID" "$RUN_DIR" || die "cannot set up $RUN_DIR"
 rm -f "$RUN_DIR/staged"   # set again by the first staging pass of this start
-# /config belongs to the builder user (again after a PUID or PGID change), and so does the
-# ISO the builder made.
+# /config belongs to the builder user (again after a PUID or PGID change).
 [ "$(stat -c %u "$CONFIG")" = 0 ] && chmod 0755 "$CONFIG"
 find "$CONFIG" -xdev \( \! -user "$BUILDER_UID" -o \! -group "$BUILDER_GID" \) -exec chown -h "$BUILDER_UID:$BUILDER_GID" {} + 2>/dev/null \
   || log "WARNING: could not give every file in $CONFIG to user $BUILDER_UID"
-for b in "$ISO_DIR"/*.built; do
-  [ -f "$b" ] && chown -h "$BUILDER_UID:$BUILDER_GID" "$b" "${b%.built}" 2>/dev/null
-done
-if [ -z "$(user_isos)" ] && ! as_builder test -w "$ISO_DIR"; then
-  log "WARNING: the ISO folder is not writable by user $BUILDER_UID; the Windows ISO builder cannot save there"
-fi
 
 as_builder "$SELF" --builders &
 builders_pid=$!
@@ -360,7 +354,7 @@ stop() {
   log "Stopping"
   [ -n "${builders_pid:-}" ] && kill -TERM "$builders_pid" 2>/dev/null || true
   [ -n "${prov_pid:-}" ] && kill -TERM "$prov_pid" 2>/dev/null || true
-  pkill -TERM -f /usr/local/bin/winiso-build 2>/dev/null || true
+  pkill -TERM -f /usr/local/bin/winmedia-build 2>/dev/null || true
   pkill -TERM -f /usr/local/bin/winject-build 2>/dev/null || true
   pkill -TERM -f /usr/local/bin/ppkg-build 2>/dev/null || true
   pkill -TERM -x dnsmasq 2>/dev/null || true

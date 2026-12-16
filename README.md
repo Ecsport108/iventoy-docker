@@ -166,8 +166,11 @@ Network boot itself is the same for both: proxy DHCP, Microsoft's signed boot ma
 2. Put `OSDCloud.iso` (from the workspace folder) in `/iso`. The log shows `serving OSDCloud.iso (its own OSDCloud deployment)`.
 3. Network-boot a device: OSDCloud starts as it does from a USB stick.
 
+Tested in a VM with Secure Boot on (2011 and 2023 certificates): an OSDCloud 26.12.14.1 zero-touch ISO network-booted, downloaded Windows 11 26H2 Pro from Microsoft, applied it, and the device started Windows setup (OOBE) from its own disk.
+
 Good to know:
 - **Only the WinPE is served.** Content kept *beside* WinPE on OSDCloud media (`OSDCloud\OS`, `OSDCloud\DriverPacks` and the like on a USB stick) isn't reachable over the network, so WinPE needs internet access and downloads Windows and driver packs from their sources. Settings that `Edit-OSDCloudWinPE` puts *inside* WinPE (the workspace's `Config` folder, e.g. Autopilot profiles) work as usual.
+- **Network drivers.** OSDCloud's WinPE comes from the Windows ADK, which has fewer network drivers than the Windows Setup WinPE that WIMguardium normally serves. If OSDCloud keeps saying *"IP address not yet assigned by DHCP"*, WinPE has no driver for the network adapter. Add it to OSDCloud's WinPE (`Edit-OSDCloudWinPE -CloudDriver *` adds the common vendor network and storage packs) or to WIMguardium's [WinPE drivers](#extra-winpe-drivers): WIMguardium loads those before OSDCloud starts.
 - **OSDCloud does the deployment:** it wipes and partitions the disk, applies Windows, adds drivers, and handles Autopilot, provisioning packages and OOBE its own way. WIMguardium's answer file, software stage, enrollment package and firmware-installer block aren't used.
 - **Zero-touch:** `AUTO_INSTALL=auto` with an OSDCloud image that starts without asking (e.g. `Edit-OSDCloudWinPE -StartOSDCloud '-ZTI'`) wipes the disk of any device that network-boots. Use it only on a build network.
 

@@ -523,7 +523,18 @@ function Install-File([string]$Path, [string]$Switches, [bool]$Signed) {
             }
             catch { Step "  provisioning failed: $($_.Exception.Message)"; return $false }
         }
-        default { Step "  $name is not an installer this stage runs (msi, exe, msix, appx, Office configuration xml)"; return $false }
+        '.ppkg' {
+            # A provisioning package (e.g. an RMM's onboarding package, such as ImmyBot's): applied
+            # as at runtime, without prompts. Its own log goes next to the build log.
+            $plog = Join-Path $LogDir "ppkg-$([IO.Path]::GetFileNameWithoutExtension($Path))"
+            try {
+                Step "  applying provisioning package $name"
+                Install-ProvisioningPackage -PackagePath $Path -ForceInstall -QuietInstall -LogsDirectoryPath $plog -ErrorAction Stop | Out-Null
+                return $true
+            }
+            catch { Step "  applying failed: $($_.Exception.Message) (logs: $plog)"; return $false }
+        }
+        default { Step "  $name is not an installer this stage runs (msi, exe, msix, appx, ppkg, Office configuration xml)"; return $false }
     }
 }
 # Microsoft 365 Apps / Office: a configuration file (Office Deployment Tool XML, from Microsoft's
@@ -596,7 +607,7 @@ function Install-Link([string]$Url, [string]$Switches) {
     catch { Step "  download failed: $($_.Exception.Message)"; return $false }
 }
 # software.txt, top to bottom, then every installer in the folder the list did not name
-# (in name order, so a 01-, 02- prefix sets the order).
+# (in name order, so a 01-, 02- prefix sets the order; provisioning packages after the rest).
 function Install-YourSoftware {
     $list = Join-Path $SoftDir 'software.txt'
     $named = @{}; $active = 0
@@ -629,8 +640,8 @@ function Install-YourSoftware {
         Step "  $(if ($ok) { 'done' } else { 'not installed' })"
     }
     $files = @(Get-ChildItem -Path $SoftDir -File -ErrorAction SilentlyContinue |
-        Where-Object { ($_.Extension -in '.exe', '.msi', '.msix', '.msixbundle', '.appx', '.appxbundle' -or ($_.Extension -eq '.xml' -and (Test-OfficeXml $_.FullName))) -and -not $named[$_.Name.ToLower()] } |
-        Sort-Object Name)
+        Where-Object { ($_.Extension -in '.exe', '.msi', '.msix', '.msixbundle', '.appx', '.appxbundle', '.ppkg' -or ($_.Extension -eq '.xml' -and (Test-OfficeXml $_.FullName))) -and -not $named[$_.Name.ToLower()] } |
+        Sort-Object @{ Expression = { $_.Extension -eq '.ppkg' } }, Name)   # provisioning packages last: they hand the device to another tool
     foreach ($f in $files) {
         Step "Your software: $($f.Name)"
         $ok = Install-File $f.FullName $null $false

@@ -24,7 +24,8 @@ All of it comes from stock Windows 11 files that the container downloads from Mi
 - **Bring your own ISO.** Serve a Windows ISO of your own instead, or a WinPE with its own deployment, such as one built with [OSDCloud](#example-osdcloud). See [Your own ISO](#your-own-iso).
 - **Storage drivers for WinPE.** The current Intel RST/VMD drivers come straight from Intel, so WinPE sees NVMe disks on modern Intel machines. Add your own WinPE drivers (e.g. for a dock's network adapter) and files for the new Windows. See [Drivers for WinPE and custom files](#drivers-for-winpe-and-custom-files).
 - **Entra enrollment package (optional).** A bulk-enrollment `enroll.ppkg` that joins each device to Entra ID and Intune, renewed automatically. See [Entra enrollment package](#optional-entra-enrollment-package).
-- **Software at first logon.** Drivers (Windows Update, then the manufacturer's business tool), runtimes, and your own software, including Microsoft 365 Apps, all installed during the build for all users. See [Software at first logon](#software-at-first-logon).
+- **A baseline at first logon.** Drivers (Windows Update, then the manufacturer's business tool), runtimes, and your own baseline software, including Microsoft 365 Apps, all installed during the build for all users. See [Software at first logon](#software-at-first-logon).
+- **Hand-off to your management tools.** Enroll in Entra ID and Intune with the managed enrollment package, or drop an RMM's provisioning package, such as ImmyBot's, in the software folder to orchestrate what comes after the build (the recommended route for multi-tenant). See [Best practices](#best-practices).
 - **No vendor software from the firmware.** Programs that the firmware pushes into Windows (WPBT) are blocked. See [Software installs from firmware](#software-installs-from-firmware).
 - **Always current.** Windows, Intel drivers, answer file and enrollment token are checked at each start (or daily) and renewed when there's something newer. See [Updates](#updates).
 
@@ -219,7 +220,7 @@ You only sign in again if the stored sign-in is revoked: the account's password 
 
 **Good to know.**
 
-- **Each renewal creates a new `package_<id>@yourdomain` account** in Entra (about four a year), and devices joined with that package are registered to it. The enrollment account can't delete users, so tidy up old `package_*` accounts by hand once no build still uses them. They're harmless if left.
+- **Each renewal creates a new `package_<id>@yourdomain` account** in Entra (about four a year), and devices joined with that package are registered to it. The enrollment account can't delete users. See [Clean up old package accounts](#clean-up-old-package-accounts) for a scheduled cleanup.
 - **Secrets on disk:** the stored sign-in lives in `/config/provisioning/` (mode 700) and is included in your backups of `/config`. It can only create bulk tokens and join devices, not administer the tenant, which is why Global Admins are refused. The package itself carries the bulk token, so any device that can network-boot from the container can read it (see [Security](#security)).
 - **How the package is built:** a `.ppkg` is a WIM. The container fills a byte-exact copy of what Windows Configuration Designer writes for *Accounts → Azure (Authority + BPRT)* and packs it with `wimlib`. Nothing else is in the package: no device name, accounts or OOBE settings.
 - If you'd rather place your own `enroll.ppkg` under `injection/custom/`, leave this off. With it on, the managed package replaces a hand-placed one (the log notes it).
@@ -227,6 +228,8 @@ You only sign in again if the stored sign-in is revoked: the account's password 
 ## Software at first logon
 
 A freshly installed Windows reaches the sign-in screen with only its inbox drivers and none of the runtimes or software your apps need. The first-logon software stage closes that gap during the build, in this order: **drivers**, then **runtimes**, then **your software**. Everything is installed for all users. By default it installs Windows Update drivers, the manufacturer's business update tool and the supported runtimes; your software list starts empty.
+
+The stage sets up a **baseline**: what every device needs before its first user signs in. Full post-install deployment (per-department apps, settings, ongoing updates) isn't this project's main job. The software folder can carry it, but your management tools do it better; see [Best practices](#best-practices).
 
 ### Drivers
 
@@ -300,6 +303,7 @@ office:Configuration.xml                       # Microsoft 365 Apps / Office (se
 ```
 
 - **Dropped installers.** Any `.msi`, `.exe`, `.msix` or `.appx` in the folder installs too, after the listed lines, in name order (prefix names with `01-`, `02-` to set it). A `.mst` with the same name as an `.msi` is applied to it.
+- **Provisioning packages.** A `.ppkg` in the folder, such as an RMM's onboarding package, is applied with Windows' `Install-ProvisioningPackage` (no prompts) **after everything else in the folder**, so the tool it hands over to takes over from a finished baseline. Its log is kept in `C:\ProgramData\Build\ppkg-<name>`. For ImmyBot, see [Several organizations: ImmyBot](#several-organizations-immybot). The [Entra enrollment package](#optional-entra-enrollment-package) has its own place and doesn't go here.
 - **Silent switches.** MSI installs silently by itself. For an EXE, the switches are detected from the installer technology: WiX Burn, Inno Setup, NSIS, InstallShield and Advanced Installer. Give them after `|` for anything else; unrecognised EXEs are skipped with a note in the log. Squirrel installers install for one user only, so they're skipped.
 - **Safety.** Every installer gets 30 minutes. One that waits on a hidden prompt is stopped so the build carries on. Downloads must carry a valid digital signature. Files you drop in the folder install even if unsigned, with a warning in the log.
 - **Prefer winget and links over files.** They fetch the current version at build time, while a dropped file is frozen at whatever you put there. The folder is served from the install share, so large installers are fine.
@@ -314,7 +318,7 @@ office:Configuration.xml                       # Microsoft 365 Apps / Office (se
 - **Time.** Installing the OSD module takes about 3 minutes, and the Windows Update sweep about 5–20. Vendor tools add roughly 10–30 more, including BIOS. `RUNTIMES=all` adds about 50 installs and, in testing, about 1 h 40 min (the DirectX web setup alone about 25 min, .NET Framework 3.5 about 15); `supported` is much shorter.
 - **Always the latest.** Everything is downloaded on the device at build time, so a change in any of it reaches your builds untested.
 
-**Tested so far** (in a VM, every setting on): the firmware install block, Windows Update, the unknown-make path, a winget install for all users (Intel Driver & Support Assistant) and a Store app provisioned for all users (Samsung Update), every runtime in `RUNTIMES=all` (Visual C++ 2005 to 2015+, .NET Framework 3.5, VSTO, DirectX, .NET 3.1 to 11 including 32-bit and ASP.NET Core, Java 8 to 25), and each kind of software-list entry (winget, Store, a signed MSI link, a dropped NSIS EXE, an Office configuration file). The Dell, HP and Lenovo paths, the other consumer and chip tools, and the vendor-page download (AMD) still need real hardware; this section will say so as each one is confirmed.
+**Tested so far** (in a VM, every setting on): the firmware install block, Windows Update, the unknown-make path, a winget install for all users (Intel Driver & Support Assistant) and a Store app provisioned for all users (Samsung Update), every runtime in `RUNTIMES=all` (Visual C++ 2005 to 2015+, .NET Framework 3.5, VSTO, DirectX, .NET 3.1 to 11 including 32-bit and ASP.NET Core, Java 8 to 25), and each kind of software-list entry (winget, Store, a signed MSI link, a dropped NSIS EXE, an Office configuration file). The Dell, HP and Lenovo paths, the other consumer and chip tools, and the vendor-page download (AMD) still need real hardware, and a provisioning package in the software folder (ImmyBot) still needs a real ImmyBot instance; this section will say so as each one is confirmed.
 
 Log: `C:\ProgramData\Build\Software.log` on the built device (Dell Command Update also writes `DellCommandUpdate.log` there, and each MSI a `msi-<name>.log`). Progress also shows in the console window during the auto-logon.
 
@@ -325,6 +329,44 @@ Many motherboards and some laptops carry a program in their firmware that Window
 - **How.** The served answer file's `pe.cmd` gets two more lines before its final reboot. They set Windows' own switch for this, `DisableWpbtExecution`, in the new installation's registry. It's written offline, so it's in place before Windows first boots. The software stage's log confirms it (*Software installs from firmware (WPBT): blocked*).
 - **Requirements.** An answer file that installs through `pe.cmd` (Schneegans generator). Installs through Windows Setup aren't changed.
 - **Absolute (Computrace).** The same mechanism carries the persistence agent of anti-theft products such as Absolute. Windows won't run it on devices built here, so on fleets that rely on Absolute, install its agent another way (for example through Intune or your RMM).
+
+## Best practices
+
+### A baseline, not full deployment
+
+WIMguardium's job ends at a clean, current, managed device: Windows installed, drivers and runtimes in place, and handed to your management tools. Full post-install deployment isn't its main job. The [software folder](#your-software) can get you there, but it's meant to set up your **baseline**: what every device needs before its first user signs in, such as your RMM or security agent. Everything in it reaches every device, and it installs once: WIMguardium doesn't update it afterwards. Apps that differ by department, customer or user, and keeping everything patched, belong in your management tools.
+
+### One organization: Entra and Intune
+
+Turn on the [Entra enrollment package](#optional-entra-enrollment-package) so each device joins Entra ID and Intune during the build, then let Intune do the rest. Dynamic groups (by department, location or device type) target apps, policies, Wi-Fi, BitLocker and your RMM agent. WIMguardium serves the same baseline to every device and knows nothing about departments, so keep that logic in Intune and Entra.
+
+### Several organizations: ImmyBot
+
+To build devices for several tenants from one container, leave the Entra enrollment package off (it belongs to a single tenant) and put your **ImmyBot provisioning package** in the software folder. In ImmyBot: *ImmyBot Agent Download* → *New Computer Flash Drive* → *Download PPKG*. At the end of the software stage the package installs the ImmyBot agent, and ImmyBot orchestrates everything after that with each customer's own deployments and tasks.
+
+- **One package for every customer.** With *Automatic Onboarding* off, new devices wait under **New Computers** in ImmyBot until you pick the customer and primary user, then onboard. With it on, they onboard into the package's tenant straight away.
+- **Don't do the work twice.** ImmyBot's onboarding also runs manufacturer driver and BIOS updates, so `OEM_DRIVERS=none` leaves those to ImmyBot. Keep the software folder to what ImmyBot shouldn't own.
+- **Timing.** ImmyBot documents applying the package during Windows setup (OOBE). WIMguardium applies it at first logon with `Install-ProvisioningPackage`, which Windows supports at any time; the package needs internet to reach your ImmyBot instance.
+
+### Prefer winget, Store IDs and links over files
+
+In `software.txt`, a `winget:` or `store:` entry, or a link that always serves the latest version, installs the current release at every build. A file dropped in the folder is frozen at the version you put there until you replace it. Use files only for what has no public source (line-of-business apps, a licensed installer, a provisioning package).
+
+### Clean up old package accounts
+
+With the [Entra enrollment package](#optional-entra-enrollment-package) on, each 90-day token creates a new `package_<id>@yourdomain` account. An account older than 90 days belongs to an expired token, so no device can join with it any more. Microsoft documents deleting the account as the way to revoke a package early; it doesn't document any effect on devices already joined with it. Deleted users can be restored for 30 days, so try it on one old account first.
+
+Deleting users needs more than the enrollment account has, so run the cleanup outside the container, for example as a scheduled **Azure Automation** runbook. Give the automation account a managed identity with the Microsoft Graph application permission `User.ReadWrite.All` (it can change any non-admin user, so keep the automation account locked down) and the `Microsoft.Graph.Authentication` and `Microsoft.Graph.Users` modules:
+
+```powershell
+Connect-MgGraph -Identity -NoWelcome
+$cutoff = (Get-Date).ToUniversalTime().AddDays(-100)   # tokens last 90 days; 10 days' margin
+Get-MgUser -Filter "startswith(userPrincipalName,'package_')" -All -Property Id,UserPrincipalName,CreatedDateTime |
+    Where-Object { $_.UserPrincipalName -match '^package_[0-9a-f-]{36}@' -and $_.CreatedDateTime -lt $cutoff } |
+    ForEach-Object { Remove-MgUser -UserId $_.Id; "deleted $($_.UserPrincipalName) (created $($_.CreatedDateTime))" }
+```
+
+The current account is always younger than 90 days, so the cleanup never touches the package your builds use.
 
 ## Updates
 
@@ -341,7 +383,7 @@ Every check is a no-op when nothing is newer, so it's safe to run often. Whateve
 
 ## Security
 
-- The share is **read-only**, for one user (`pxe`) with a random password generated on first start (`/config/.smb-password`). WinPE carries that password, so **any device that can network-boot from the container can read the share**: the answer file (with your local admin password) and the enrollment package. That's the same exposure as any network install server. Keep the container on a build network, and remember the enrollment token's 90-day life.
+- The share is **read-only**, for one user (`pxe`) with a random password generated on first start (`/config/.smb-password`). WinPE carries that password, so **any device that can network-boot from the container can read the share**: the answer file (with your local admin password), the enrollment package and your software folder (an RMM's provisioning package may carry its install key). That's the same exposure as any network install server. Keep the container on a build network, and remember the enrollment token's 90-day life.
 - The share answers only the container's own subnet (the one proxy DHCP reaches), speaks SMB 3 only and requires signing; no guest or anonymous access.
 - Nothing is served beyond the install: no web UI, no other shares.
 - **Least privilege inside the container.** Only a small supervisor and Samba (which switches to the share's user per connection) run as root. Everything that downloads, unpacks or writes `/config` runs as `PUID:PGID` (default 99:100), and so does the log watcher. The proxy DHCP responder and dnsmasq bind their ports and then run as `nobody`. On start the container gives `/config` files to `PUID:PGID`.

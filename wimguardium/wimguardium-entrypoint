@@ -89,6 +89,10 @@ mkdir -p "$ISO_DIR" "$INJECT_SRC" "$AUTOINSTALL_DIR" "$SOFTWARE_DIR" "$SERVE" "$
 # when it runs:
 #office:Configuration.xml
 #
+# Provisioning package (.ppkg), e.g. your RMM's onboarding package such as ImmyBot's: put it
+# in this folder. It is applied after everything else here, so the RMM takes over from a
+# finished baseline.
+#
 # Installer files: any .msi, .exe, .msix or .appx placed in this folder installs too, after
 # the lines above, in name order (prefix names with 01-, 02- to set the order). A .mst with
 # the same name as an .msi is applied to it. Name a file here to set its order or switches:

@@ -104,7 +104,8 @@ The image holds scripts and standard Ubuntu packages, and no Windows media. Anyt
 - **Several organizations: ImmyBot.** Leave the enrollment package off (it belongs to one tenant) and put your ImmyBot provisioning package in the software folder. ImmyBot takes over from the baseline with each customer's own deployments. See [ImmyBot](docs/immybot.md).
 - **Prefer winget, Store IDs and links over files.** They install the current release at every build; a dropped file stays at the version you put there. Use files only for what has no public source, such as line-of-business apps or a provisioning package.
 - **Deploy each thing from one place.** If Intune, ImmyBot or your RMM already deploys Microsoft 365 Apps or the manufacturer's driver tools, leave them out of the build (`OEM_DRIVERS=none` for driver tools).
-- **Clean up old package accounts.** With the enrollment package on, each 90-day token leaves a `package_<id>` account in Entra. A scheduled runbook can delete the expired ones. See [Clean up old package accounts](docs/enrollment-package.md#clean-up-old-package-accounts).
+- **Set the primary user once a device is handed out.** Bulk-enrolled devices start without one, so Intune treats them as shared. In Intune, [change the primary user](https://learn.microsoft.com/en-us/intune/device-management/inventory-and-status/find-primary-user) to the person who uses the device. That turns on Company Portal self-service and user-targeted assignments, and makes that person the device's owner in Entra in place of the `package_` account. Leave truly shared devices without one.
+- **Clean up old package accounts.** With the enrollment package on, each 90-day token leaves a `package_<id>` account in Entra. A scheduled runbook can delete the expired ones; devices already joined aren't affected. See [Clean up old package accounts](docs/enrollment-package.md#clean-up-old-package-accounts).
 - **Keep the container on a build network.** Any device that can network-boot from it can read the share (see [Security](#security)), and `AUTO_INSTALL=auto` belongs only on an isolated network.
 
 ## Security
@@ -130,7 +131,7 @@ The first-logon stage uses these projects at build time (none of their code is i
 - [OSD PowerShell module](https://github.com/OSDeploy/OSD) (the engine behind OSDCloud), David Segura / Recast Software and contributors, GPL-3.0: Windows Update drivers, Dell and HP support checks, HP Image Assistant, OEM driver packs.
 - [LSUClient](https://github.com/jantari/LSUClient), jantari, MIT: Lenovo updates.
 - [Get-MSStoreInstaller](https://www.powershellgallery.com/packages/Get-MSStoreInstaller), MIT: Microsoft Store download links.
-- [OEMScout](https://github.com/consigcody94/OEMScout), consigcody94, MIT: the approach for the vendor support checks. A young project worth watching for deeper integration later.
+- [OEMScout](https://github.com/consigcody94/OEMScout), consigcody94, MIT: the approach for the vendor support checks.
 
 Answer files: Christoph Schneegans' [unattend generator](https://schneegans.de/windows/unattend-generator/). And thanks to [iVentoy](https://www.iventoy.com), where this project began.
 

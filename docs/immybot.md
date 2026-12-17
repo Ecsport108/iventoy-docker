@@ -6,5 +6,5 @@ To build devices for several tenants from one container, leave the Entra enrollm
 
 - **One package for every customer.** Leave *Automatic Onboarding* off and each device waits in ImmyBot until you assign it, as ImmyBot's onboarding guide describes.
 - **Don't do the work twice.** ImmyBot's onboarding also runs manufacturer driver and BIOS updates, so `OEM_DRIVERS=none` leaves those to ImmyBot. Keep the software folder to what ImmyBot shouldn't own.
-- **Timing.** ImmyBot documents applying the package during Windows setup (OOBE). WIMguardium applies it at first logon with [`Install-ProvisioningPackage`](https://learn.microsoft.com/en-us/powershell/module/provisioning/install-provisioningpackage), which Windows supports at any time; the package needs internet to reach your ImmyBot instance. Not yet tested against a real ImmyBot instance.
+- **Timing.** ImmyBot's [onboarding guide](https://www.immy.bot/documentation/basic-instance-management/onboarding/) applies the package with [`Install-ProvisioningPackage`](https://learn.microsoft.com/en-us/powershell/module/provisioning/install-provisioningpackage) during Windows setup. WIMguardium runs the same command at first logon, once the baseline is in place. The package needs internet to reach your ImmyBot instance.
 

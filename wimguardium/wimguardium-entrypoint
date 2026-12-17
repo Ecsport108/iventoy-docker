@@ -98,6 +98,10 @@ mkdir -p "$ISO_DIR" "$INJECT_SRC" "$AUTOINSTALL_DIR" "$SOFTWARE_DIR" "$PROVISION
 #LineOfBusinessApp.msi | PROPERTY=value
 #VendorTool.exe | /quiet /norestart
 #
+# Scripts: a .ps1, .bat or .cmd here (a vendor's install script, for example) runs as written,
+# like the files above; arguments go after "|":
+#VendorAgent.ps1
+#
 # Large files are fine: the folder is served from the install share during the install.
 EOF
 
@@ -320,7 +324,10 @@ mkdir -p "$RUN_DIR" && chown "$BUILDER_UID:$BUILDER_GID" "$RUN_DIR" || die "cann
 rm -f "$RUN_DIR/staged"   # set again by the first staging pass of this start
 # /config belongs to the builder user (again after a PUID or PGID change).
 [ "$(stat -c %u "$CONFIG")" = 0 ] && chmod 0755 "$CONFIG"
-find "$CONFIG" -xdev \( \! -user "$BUILDER_UID" -o \! -group "$BUILDER_GID" \) -exec chown -h "$BUILDER_UID:$BUILDER_GID" {} + 2>/dev/null \
+# A private folder the builder already owns (entra/, mode 700) is skipped: without
+# CAP_DAC_OVERRIDE root can't look inside, and everything in it is the builder's own.
+find "$CONFIG" -xdev \( -type d -user "$BUILDER_UID" \! -readable -prune \) -o \
+  \( \! -user "$BUILDER_UID" -o \! -group "$BUILDER_GID" \) -exec chown -h "$BUILDER_UID:$BUILDER_GID" {} + 2>/dev/null \
   || warn "could not give every file in $CONFIG to user $BUILDER_UID"
 
 as_builder "$SELF" --builders &

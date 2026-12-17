@@ -23,9 +23,9 @@ a=" -Oem $(setting_choice OEM_DRIVERS business none business all)"
 a+=" -Runtimes $(setting_choice RUNTIMES supported none supported all)"
 setting_bool CHIP_DRIVERS false && a+=" -Chip"
 # Your software: a software.txt with at least one line that isn't blank or a comment, or
-# an installer or Office configuration file dropped in the folder.
+# an installer, script or Office configuration file dropped in the folder.
 if grep -qsvE '^[[:space:]]*(#|$)' "$SOFTWARE_DIR/software.txt" \
-   || has_files "$SOFTWARE_DIR" -iname '*.msi' -o -iname '*.exe' -o -iname '*.msix' -o -iname '*.msixbundle' -o -iname '*.appx' -o -iname '*.appxbundle' \
+   || has_files "$SOFTWARE_DIR" -iname '*.msi' -o -iname '*.exe' -o -iname '*.msix' -o -iname '*.msixbundle' -o -iname '*.appx' -o -iname '*.appxbundle' -o -iname '*.ps1' -o -iname '*.bat' -o -iname '*.cmd' \
    || [ -n "$(find "$SOFTWARE_DIR" -maxdepth 1 -type f -iname '*.xml' -exec grep -lqsi '<Configuration' {} \; -print 2>/dev/null | head -n1)" ]; then
   a+=" -Software"
 fi

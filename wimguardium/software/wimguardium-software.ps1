@@ -520,6 +520,9 @@ function Install-File([string]$Path, [string]$Switches, [bool]$Signed) {
             return (Invoke-Installer $Path $Switches)
         }
         '.xml' { return (Install-Office $Path) }
+        # Scripts (a vendor's install script, for example) run as written; its arguments follow "|".
+        '.ps1' { return (Invoke-Installer "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" "-NoProfile -ExecutionPolicy Bypass -File `"$Path`" $Switches".TrimEnd()) }
+        { $_ -in '.bat', '.cmd' } { $c = "`"$Path`" $Switches".TrimEnd(); return (Invoke-Installer "$env:windir\System32\cmd.exe" "/d /c `"$c`"") }
         { $_ -in '.msix', '.msixbundle', '.appx', '.appxbundle' } {
             try {
                 Step "  provisioning $name for all users"
@@ -528,7 +531,7 @@ function Install-File([string]$Path, [string]$Switches, [bool]$Signed) {
             }
             catch { Step "  provisioning failed: $($_.Exception.Message)"; return $false }
         }
-        default { Step "  $name is not an installer this stage runs (msi, exe, msix, appx, Office configuration xml)"; return $false }
+        default { Step "  $name is not an installer this stage runs (msi, exe, msix, appx, Office configuration xml, ps1, bat, cmd)"; return $false }
     }
 }
 # Microsoft 365 Apps / Office: a configuration file (Office Deployment Tool XML, from Microsoft's
@@ -634,7 +637,7 @@ function Install-YourSoftware {
         Step "  $(if ($ok) { 'done' } else { 'not installed' })"
     }
     $files = @(Get-ChildItem -Path $SoftDir -File -ErrorAction SilentlyContinue |
-        Where-Object { ($_.Extension -in '.exe', '.msi', '.msix', '.msixbundle', '.appx', '.appxbundle' -or ($_.Extension -eq '.xml' -and (Test-OfficeXml $_.FullName))) -and -not $named[$_.Name.ToLower()] } |
+        Where-Object { ($_.Extension -in '.exe', '.msi', '.msix', '.msixbundle', '.appx', '.appxbundle', '.ps1', '.bat', '.cmd' -or ($_.Extension -eq '.xml' -and (Test-OfficeXml $_.FullName))) -and -not $named[$_.Name.ToLower()] } |
         Sort-Object Name)
     foreach ($f in $files) {
         Step "Your software: $($f.Name)"

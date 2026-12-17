@@ -8,7 +8,9 @@
 #
 # Build from the repository root: docker build -t wimguardium .
 
-FROM ubuntu:24.04
+# CI passes Amazon's mirror of Docker's official images here when Docker Hub refuses the pull.
+ARG BASE=ubuntu:24.04
+FROM ${BASE}
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \

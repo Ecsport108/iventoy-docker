@@ -31,9 +31,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Docker Hub sometimes refuses pulls from GitHub's shared runners (429). Retry, then
+      # fall back to Amazon's mirror of the same official image.
+      - name: Pull the base image
+        run: |
+          base=ubuntu:24.04
+          for wait in 30 90 0; do
+            docker pull -q "$base" && break
+            if [ "$wait" = 0 ]; then
+              base=public.ecr.aws/docker/library/ubuntu:24.04
+              echo "::warning::Docker Hub refused the pull; using $base"
+              docker pull -q "$base"
+            else sleep "$wait"; fi
+          done
+          echo "BASE=$base" >> "$GITHUB_ENV"
+
       - name: Build
         run: |
-          docker build --pull \
+          docker build --build-arg BASE="$BASE" \
             --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
             --label org.opencontainers.image.revision=${{ github.sha }} \
             -t wimguardium:ci .

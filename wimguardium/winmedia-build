@@ -63,8 +63,9 @@ WORK="${WORK:-$OUT.work}"
 mkdir -p "$WORK"
 
 UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0'
-log(){ echo "[winmedia $(date -u +%H:%M:%S)] $*"; }
-die(){ echo "[winmedia] ERROR: $*" >&2; exit 1; }
+LOG_TAG=winmedia
+for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/lib.sh; do
+  [ -f "$WG_LIB" ] && break; done; . "$WG_LIB"
 
 # Friendly release label from a build major (when the ESD filename lacks an NNhN token).
 release_from_build(){ case "$1" in
@@ -88,7 +89,7 @@ fetch_catalog(){
     url=$(printf '%s' "$resp" | tr '{' '\n' | grep '"FileName":"products.cab"' \
           | grep -oE '"Url":"[^"]+"' | head -n1 | sed -E 's/^"Url":"//; s/"$//') || url=""
   else
-    log "WARN: pinned Microsoft Root CA 2011 not found/valid at $MSROOT -- cannot verify the dynamic catalog endpoint"
+    warn "pinned Microsoft Root CA 2011 not found/valid at $MSROOT -- cannot verify the dynamic catalog endpoint"
   fi
   if [ -n "$url" ] && curl -fsSL --max-time 180 -A "$UA" -o "$cab" "$url" 2>/dev/null; then
     log "catalog: dynamic Windows Update (endpoint verified via Microsoft Root CA 2011)"
@@ -166,7 +167,7 @@ fi
 verify_esd(){
   if [ -n "$SHA256" ]; then echo "$SHA256  $1" | sha256sum -c --status
   elif [ -n "$SHA1" ]; then echo "$SHA1  $1" | sha1sum -c --status
-  else log "WARN: catalog gave no hash for this ESD; cannot verify integrity"; return 0; fi
+  else warn "catalog gave no hash for this ESD; cannot verify integrity"; return 0; fi
 }
 ESD="$WORK/$FILE"
 if [ -f "$ESD" ] && verify_esd "$ESD"; then

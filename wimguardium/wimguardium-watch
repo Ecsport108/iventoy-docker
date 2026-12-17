@@ -22,7 +22,10 @@ RERUN=300   # seconds after its boot manager ran in which a client's re-download
 auto="${AUTO_FALLBACK:-false}"; auto="${auto,,}"
 full="${PXE_LOG:-}"; full="${full,,}"
 
-say(){ echo "[pxe] $*" >&2; }
+LOG_TAG=pxe
+for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/lib.sh; do
+  [ -f "$WG_LIB" ] && break; done; . "$WG_LIB"
+say(){ log "$@"; }
 eras(){ read -r def fb < "$ERAS_FILE" 2>/dev/null; echo "${def:-?} ${fb:-}"; }
 
 declare -A ip_mac pend_t pend_kind ran probe

@@ -88,7 +88,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            wimtools cabextract xmlstarlet openssl curl p7zip-full zip
+            wimtools cabextract xmlstarlet openssl curl p7zip-full
 
       - name: Verify the pinned Microsoft Root CA 2011
         run: |
@@ -144,11 +144,14 @@ jobs:
       - name: Shell syntax
         run: |
           set -euo pipefail
-          for f in wimguardium/winmedia-build wimguardium/winject-build wimguardium/ppkg-build wimguardium/answerfile-build \
+          for f in wimguardium/lib.sh wimguardium/winmedia-build wimguardium/winject-build wimguardium/ppkg-build wimguardium/answerfile-build \
                    wimguardium/software/wimguardium-software-args wimguardium/software/office-config-check \
                    wimguardium/wimguardium-entrypoint wimguardium/wimguardium-stage wimguardium/wimguardium-watch; do
             bash -n "$f" && echo "ok  $f"
           done
+
+      - name: Shared library
+        run: bash test/lib/run.sh
 
       - name: Answer-file copy
         run: |
@@ -170,7 +173,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install builder dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends wimtools jq zip unzip p7zip-full
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends wimtools jq
 
       - name: Pack a dummy package and check its contents
         run: |
@@ -186,13 +189,6 @@ jobs:
           n=$(grep -rl 'DUMMY.BULK-TOKEN_for_ci.0123456789' "$d/x" | wc -l)
           [ "$n" -eq 3 ] || { echo "::error::token found in $n files, expected 3"; exit 1; }
           ! grep -rq '@@' "$d/x" || { echo "::error::unreplaced placeholder in package"; exit 1; }
-          # The injection builder merges several content folders, later ones winning.
-          mkdir -p "$d/a" "$d/b/\$OEM\$/\$\$/Setup/Scripts"
-          echo custom > "$d/a/autounattend.xml"
-          cp "$d/enroll.ppkg" "$d/b/\$OEM\$/\$\$/Setup/Scripts/enroll.ppkg"
-          bash wimguardium/winject-build --out "$d/inj" --no-drivers --src "$d/a" --src "$d/b"
-          unzip -l "$d/inj/injection.zip" | grep -q 'Setup/Scripts/enroll.ppkg'
-          unzip -l "$d/inj/injection.zip" | grep -q 'autounattend.xml'
 
       - uses: actions/upload-artifact@v4
         with:

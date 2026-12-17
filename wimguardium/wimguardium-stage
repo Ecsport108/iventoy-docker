@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wimguardium-stage -- build what the PXE services serve, from the stock Windows files (the
-# built /config/windows, or your ISO), your answer file and the injection content. Safe to
+# built /config/windows, or your ISO), your answer file, drivers and custom files. Safe to
 # re-run: only what changed is rebuilt, and every file is swapped in whole, so a device
 # that is booting never sees a half-written one.
 #
@@ -15,7 +15,7 @@
 #   /config/serve/share/   (SMB share "install", mapped as Z: in WinPE)
 #     sources/install.*      the media's install image (a link to the built one)
 #     autounattend.xml       the served answer file
-#     $OEM$\, $WinPEPackage$\  the software stage, your software, enroll.ppkg, ...
+#     $OEM$\, $WinPEPackage$\  the first-logon stage, your software and provisioning packages, ...
 #   /config/serve/dnsmasq.conf, smb.conf
 #
 # Nothing in the media is changed: files are copied (or linked) out of it, and WinPE is a copy.
@@ -33,15 +33,17 @@ ISO_DIR=/iso
 MEDIA_DIR="$CONFIG/windows"                # the built Windows files (winmedia-build)
 SERVE="$CONFIG/serve"
 TFTP="$SERVE/tftp"; SHARE="$SERVE/share"; BASE="$SERVE/base"; WORK="$SERVE/work"
-INJ="$CONFIG/injection/injection.zip"
+INTEL_DRIVERS="$CONFIG/injection/intel"       # the Intel RST/VMD drivers (winject-build)
+CUSTOM="$CONFIG/injection/custom"            # your WinPE drivers ($WinPEDriver$) and custom files
 ANSWER_DIR="$CONFIG/autoinstall"
-STAGE_SRC="$CONFIG/software-inject"          # the software stage, from the entrypoint
+STAGE_SRC="$CONFIG/firstlogon"               # the first-logon stage, from the entrypoint
 FALLBACK_DIR="$CONFIG/boot-fallback"         # devices given the fallback boot manager
 SMB_PASS_FILE="$CONFIG/.smb-password"
 BOOTMGR_GUID='{9dea862c-5cdd-4e70-acc1-f32b344d4795}'
 
-log(){ echo "[wimguardium-stage] $*" >&2; }
-fail(){ log "ERROR: $*"; exit 1; }
+LOG_TAG=wimguardium-stage
+for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/lib.sh; do
+  [ -f "$WG_LIB" ] && break; done; . "$WG_LIB"
 fp(){ sha256sum | cut -c1-32; }
 mkdir -p "$TFTP" "$SHARE" "$WORK" "$FALLBACK_DIR"
 
@@ -50,12 +52,12 @@ SERVER_IP="${SERVER_IP:-}"
 if [ -z "$SERVER_IP" ]; then
   SERVER_IP=$(ip -4 -o addr show scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4; exit}')
 fi
-[[ "$SERVER_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "could not work out this server's IPv4 address; set SERVER_IP"
+[[ "$SERVER_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "could not work out this server's IPv4 address; set SERVER_IP"
 IFACE=$(ip -4 -o addr show 2>/dev/null | awk -v ip="$SERVER_IP" '{a=$4; sub(/\/.*/, "", a); if (a == ip) {print $2; exit}}')
-[ -n "$IFACE" ] || fail "SERVER_IP $SERVER_IP is not an address of this container"
+[ -n "$IFACE" ] || die "SERVER_IP $SERVER_IP is not an address of this container"
 # The install share answers this subnet only (the one proxy DHCP reaches).
 PREFIX=$(ip -4 -o addr show dev "$IFACE" 2>/dev/null | awk -v ip="$SERVER_IP" '{split($4, a, "/"); if (a[1] == ip) {print a[2]; exit}}')
-[[ "$PREFIX" =~ ^[0-9]+$ ]] && [ "$PREFIX" -le 32 ] || fail "could not work out the subnet of $SERVER_IP"
+[[ "$PREFIX" =~ ^[0-9]+$ ]] && [ "$PREFIX" -le 32 ] || die "could not work out the subnet of $SERVER_IP"
 net_of() {  # net_of IP PREFIX -> network address
   local IFS=. o n=0 m; read -r -a o <<< "$1"
   n=$(( (o[0] << 24) | (o[1] << 16) | (o[2] << 8) | o[3] ))
@@ -117,13 +119,13 @@ extract_base(){
   mkdir -p "$new/iso"
   media_get "$new/iso" efi/boot/bootx64.efi efi/microsoft/boot/bcd 'efi/microsoft/boot/fonts/*' boot/boot.sdi sources/boot.wim
   for f in efi/boot/bootx64.efi efi/microsoft/boot/bcd boot/boot.sdi sources/boot.wim; do
-    [ -f "$new/iso/$f" ] || { rm -rf "$new"; fail "$src_label has no $f; it is not 64-bit UEFI Windows media"; }
+    [ -f "$new/iso/$f" ] || { rm -rf "$new"; die "$src_label has no $f; it is not 64-bit UEFI Windows media"; }
   done
   # WinPE: only the image the media boots (Windows Setup), which is all the install needs.
   bi=$(wiminfo "$new/iso/sources/boot.wim" --header 2>/dev/null | awk -F'= ' '/^Boot Index/{print $2+0}')
   [ "${bi:-0}" -gt 0 ] || bi=$(wiminfo "$new/iso/sources/boot.wim" | awk '/^Image Count/{print $3+0}')
   wimexport "$new/iso/sources/boot.wim" "$bi" "$new/winpe.wim" --boot >/dev/null \
-    || { rm -rf "$new"; fail "could not copy WinPE out of boot.wim"; }
+    || { rm -rf "$new"; die "could not copy WinPE out of boot.wim"; }
   rm -f "$new/iso/sources/boot.wim"
   # Boot managers. The media's bootx64.efi, and the copy Windows keeps in WinPE for the 2023
   # certificates (EFI_EX), each with its text resources. Each is named by who signed it.
@@ -144,7 +146,7 @@ extract_base(){
   done
   rm -rf "$new/ex"
   [ -f "$new/bm/2011/bootmgfw.efi" ] || [ -f "$new/bm/2023/bootmgfw.efi" ] \
-    || { rm -rf "$new"; fail "no Microsoft-signed boot manager found in $src_label"; }
+    || { rm -rf "$new"; die "no Microsoft-signed boot manager found in $src_label"; }
   for era in 2011 2023; do
     if [ -f "$new/bm/$era/bootmgfw.efi" ]; then log "boot manager signed for the $era certificates: found"
     else rmdir "$new/bm/$era/mui" "$new/bm/$era" 2>/dev/null; log "boot manager signed for the $era certificates: not in this media"; fi
@@ -162,7 +164,7 @@ extract_base(){
     done
   fi
   if [ -z "$(ls "$SHARE/sources.new" 2>/dev/null)" ]; then
-    [ -n "$iso" ] || { rm -rf "$new" "$SHARE/sources.new"; fail "$src_label has no sources/install.wim"; }
+    [ -n "$iso" ] || { rm -rf "$new" "$SHARE/sources.new"; die "$src_label has no sources/install.wim"; }
     # No install image: a WinPE with a deployment of its own (OSDCloud, for example). Its
     # startup (startnet.cmd, or its own winpeshl.ini) decides what happens.
     mkdir -p "$new/own"
@@ -184,18 +186,12 @@ extract_base(){
 own_pe=$(head -n1 "$BASE/own-pe" 2>/dev/null)   # OSDCloud | WinPE: a WinPE with its own deployment
 
 # ---------------------------------------------------------------- boot managers
-want="${BOOT_MANAGER:-2023}"; want="${want//[[:space:]]/}"
-case "$want" in 2011|2023) ;; *) log "BOOT_MANAGER='$want' is not 2023 or 2011; using 2023"; want=2023 ;; esac
+want=$(setting_choice BOOT_MANAGER 2023 2023 2011)
 other=$([ "$want" = 2023 ] && echo 2011 || echo 2023)
 if [ ! -f "$BASE/bm/$want/bootmgfw.efi" ]; then
-  log "WARNING: the media has no boot manager for the $want certificates; serving the $other one to every device"
+  warn "the media has no boot manager for the $want certificates; serving the $other one to every device"
   want=$other; other=""
 elif [ ! -f "$BASE/bm/$other/bootmgfw.efi" ]; then other=""; fi
-put(){  # put SRC DEST -> replace DEST with SRC only when they differ (atomic)
-  mkdir -p "$(dirname "$2")"
-  cmp -s "$1" "$2" 2>/dev/null && return 0
-  cp "$1" "$2.new" && mv -f "$2.new" "$2"
-}
 put "$BASE/bm/$want/bootmgfw.efi" "$TFTP/bootmgfw.efi"
 if [ -n "$other" ]; then put "$BASE/bm/$other/bootmgfw.efi" "$TFTP/bootmgfw-fallback.efi"
 else rm -f "$TFTP/bootmgfw-fallback.efi"; fi
@@ -210,12 +206,11 @@ put "$BASE/iso/boot/boot.sdi" "$TFTP/boot/boot.sdi"
 for f in "$BASE/iso/efi/microsoft/boot/fonts"/*; do [ -f "$f" ] && put "$f" "$TFTP/efi/microsoft/boot/fonts/$(basename "$f")"; done
 
 # ---------------------------------------------------------------- boot configuration (BCD)
-mode="${AUTO_INSTALL:-menu}"; mode="${mode,,}"
-case "$mode" in menu|auto) ;; *) log "AUTO_INSTALL='$mode' is not menu or auto; using menu"; mode=menu ;; esac
+mode=$(setting_choice AUTO_INSTALL menu menu auto)
 utf16hex(){ printf '%s' "$1" | iconv -t UTF-16LE | od -An -v -tx1 | tr -s ' \n' ',' | sed 's/^,//; s/,$//'; }
 bcd=$(mktemp); cp "$BASE/iso/efi/microsoft/boot/bcd" "$bcd"
 def=$(hivexget "$bcd" "\\Objects\\$BOOTMGR_GUID\\Elements\\23000003" Element 2>/dev/null | tr -d '\0')
-[[ "$def" =~ ^\{[0-9a-f-]{36}\}$ ]] || { rm -f "$bcd"; fail "the media's boot configuration has no default entry"; }
+[[ "$def" =~ ^\{[0-9a-f-]{36}\}$ ]] || { rm -f "$bcd"; die "the media's boot configuration has no default entry"; }
 {
   echo 'Windows Registry Editor Version 5.00'
   echo
@@ -234,7 +229,7 @@ def=$(hivexget "$bcd" "\\Objects\\$BOOTMGR_GUID\\Elements\\23000003" Element 2>/
     echo "[\\Objects\\$BOOTMGR_GUID\\Elements\\25000004]"; echo '"Element"=hex(3):00,00,00,00,00,00,00,00'
   fi
 } > "$WORK/bcd.reg"
-hivexregedit --merge "$bcd" "$WORK/bcd.reg" >/dev/null 2>&1 || { rm -f "$bcd"; fail "could not edit the boot configuration"; }
+hivexregedit --merge "$bcd" "$WORK/bcd.reg" >/dev/null 2>&1 || { rm -f "$bcd"; die "could not edit the boot configuration"; }
 put "$bcd" "$TFTP/boot/bcd"; rm -f "$bcd"
 
 # ---------------------------------------------------------------- answer file
@@ -256,8 +251,8 @@ elif [ -n "$answer" ]; then
   rc=0; res=$(answerfile-build "${opts[@]}" "$answer" "$served") || rc=$?
   case $rc in
     0) [[ "$res" == changed* ]] && log "answer file: served copy updated (${res#changed })" ;;
-    3) cmp -s "$answer" "$served" || cp "$answer" "$served" ;;
-    *) cp "$answer" "$served"; log "WARNING: serving $(basename "$answer") without the additions" ;;
+    3) put "$answer" "$served" ;;
+    *) cp "$answer" "$served"; warn "serving $(basename "$answer") without the additions" ;;
   esac
   chmod 0644 "$served"
   # Schneegans files install through their own pe.cmd, which wpeinit runs; any other answer
@@ -267,36 +262,39 @@ else
   rm -f "$served"; runner=none
 fi
 
-# ---------------------------------------------------------------- injection content
-# $WinPEDriver$ goes into WinPE (storage and network drivers are needed before the share is
-# reachable); everything else is served from the share.
-inj_dir="$WORK/injection"
-inj_stamp=$( { stat -c '%s %Y' "$INJ" 2>/dev/null; } )
-if [ "$(cat "$WORK/.injection-stamp" 2>/dev/null)" != "$inj_stamp" ]; then
-  rm -rf "$inj_dir"
-  if [ -f "$INJ" ]; then
-    mkdir -p "$inj_dir" && unzip -q -o "$INJ" -d "$inj_dir" || { rm -rf "$inj_dir"; fail "could not read $INJ"; }
-  fi
-  echo "$inj_stamp" > "$WORK/.injection-stamp"
+# The container applies provisioning packages itself (first-logon stage); an answer file that
+# applies them too would apply each one twice.
+if [ -f "$served" ] && grep -qi 'Install-ProvisioningPackage' "$served"; then
+  warn "$(basename "$answer") applies a provisioning package itself; WIMguardium applies the packages in /config/provisioning, so remove that step from the answer file"
 fi
-drivers="$inj_dir/\$WinPEDriver\$"
 
-# The share: the software stage first, then the injection content over it (so a managed
-# enroll.ppkg wins), mirrored so removed files disappear too.
+# ---------------------------------------------------------------- drivers and custom files
+# WinPE's drivers: the Intel RST/VMD set and yours (storage and network drivers are needed
+# before the share is reachable), gathered into one folder for WinPE.
+drivers="$WORK/winpe-drivers"; rm -rf "$drivers"
+if [ -d "$INTEL_DRIVERS" ] || [ -d "$CUSTOM/\$WinPEDriver\$" ]; then
+  mkdir -p "$drivers"
+  [ -d "$INTEL_DRIVERS" ] && rsync -a --exclude='.*' "$INTEL_DRIVERS/" "$drivers/intel/"
+  [ -d "$CUSTOM/\$WinPEDriver\$" ] && rsync -a "$CUSTOM/\$WinPEDriver\$/" "$drivers/"
+  [ -n "$(find "$drivers" -type f | head -n1)" ] || rm -rf "$drivers"
+fi
+
+# The share: the first-logon stage and your custom files ($OEM$, $WinPEPackage$), mirrored so
+# removed files disappear too. Nothing reads them in a WinPE with its own deployment.
 oem_src=()
 [ -d "$STAGE_SRC/\$OEM\$" ] && oem_src+=("$STAGE_SRC/\$OEM\$/")
-[ -d "$inj_dir/\$OEM\$" ] && oem_src+=("$inj_dir/\$OEM\$/")
-[ -n "$own_pe" ] && oem_src=()   # nothing reads them in its own deployment
+[ -d "$CUSTOM/\$OEM\$" ] && oem_src+=("$CUSTOM/\$OEM\$/")
+[ -n "$own_pe" ] && oem_src=()
 if [ ${#oem_src[@]} -gt 0 ]; then
   mkdir -p "$SHARE/\$OEM\$"; rsync -a --copy-dirlinks --delete "${oem_src[@]}" "$SHARE/\$OEM\$/"
 else rm -rf "$SHARE/\$OEM\$"; fi
-if [ -z "$own_pe" ] && [ -d "$inj_dir/\$WinPEPackage\$" ]; then mkdir -p "$SHARE/\$WinPEPackage\$"; rsync -a --delete "$inj_dir/\$WinPEPackage\$/" "$SHARE/\$WinPEPackage\$/"
+if [ -z "$own_pe" ] && [ -d "$CUSTOM/\$WinPEPackage\$" ]; then mkdir -p "$SHARE/\$WinPEPackage\$"; rsync -a --delete "$CUSTOM/\$WinPEPackage\$/" "$SHARE/\$WinPEPackage\$/"
 else rm -rf "$SHARE/\$WinPEPackage\$"; fi
 if [ -f "$served" ]; then put "$served" "$SHARE/autounattend.xml"; else rm -f "$SHARE/autounattend.xml"; fi
 chmod -R a+rX "$SHARE" "$TFTP"
 
 # ---------------------------------------------------------------- WinPE (boot.wim)
-[ -s "$SMB_PASS_FILE" ] || fail "no share password at $SMB_PASS_FILE"
+[ -s "$SMB_PASS_FILE" ] || die "no share password at $SMB_PASS_FILE"
 pass=$(cat "$SMB_PASS_FILE")
 # Schneegans' pe.cmd adds the drivers in X:\$WinPEDriver$ to the new Windows. Windows Setup
 # imports that folder itself as well, which fails for drivers already loaded (and is not needed:
@@ -364,7 +362,7 @@ else
 fi
 [ -f "$served" ] && cp "$served" "$pe/pxe/unattend.xml"
 printf '[LaunchApps]\r\n%%SYSTEMROOT%%\\System32\\cmd.exe, /k %%SYSTEMDRIVE%%\\pxe\\start.cmd\r\n' > "$pe/winpeshl.ini"
-want_fp=$( { echo "$src_stamp"; cat "$pe/pxe/"* "$pe/winpeshl.ini"; [ -d "$drivers" ] && (cd "$drivers" && find . -type f -printf '%p %s %T@\n' | sort); } | fp )
+want_fp=$( { echo "$src_stamp"; cat "$pe/pxe/"* "$pe/winpeshl.ini"; [ -d "$drivers" ] && tree_listing "$drivers"; } | fp )
 if [ "$(cat "$TFTP/sources/.boot.wim.fp" 2>/dev/null)" != "$want_fp" ] || [ ! -f "$TFTP/sources/boot.wim" ]; then
   mkdir -p "$TFTP/sources"
   cp "$BASE/winpe.wim" "$TFTP/sources/boot.wim.new"
@@ -378,7 +376,7 @@ if [ "$(cat "$TFTP/sources/.boot.wim.fp" 2>/dev/null)" != "$want_fp" ] || [ ! -f
       [ -d "$drivers" ] && echo "add '$drivers' $pe_drv_wim"
     } > "$WORK/wimupdate.txt"
     wimupdate "$TFTP/sources/boot.wim.new" 1 < "$WORK/wimupdate.txt" >/dev/null \
-      || { rm -f "$TFTP/sources/boot.wim.new"; fail "could not build WinPE"; }
+      || { rm -f "$TFTP/sources/boot.wim.new"; die "could not build WinPE"; }
   fi
   chmod 0644 "$TFTP/sources/boot.wim.new"
   mv -f "$TFTP/sources/boot.wim.new" "$TFTP/sources/boot.wim"
@@ -403,8 +401,7 @@ done
   echo "enable-tftp"
   echo "tftp-root=$TFTP"
   echo "tftp-lowercase"
-} > "$SERVE/dnsmasq.conf.new"
-mv -f "$SERVE/dnsmasq.conf.new" "$SERVE/dnsmasq.conf"
+} | write_atomic "$SERVE/dnsmasq.conf"
 echo "$SERVER_IP $TFTP" > "$SERVE/proxydhcp.args"
 {
   echo "# Generated by wimguardium-stage; changes are overwritten."
@@ -431,8 +428,7 @@ echo "$SERVER_IP $TFTP" > "$SERVE/proxydhcp.args"
   echo "  browseable = no"
   echo "  valid users = pxe"
   echo "  veto files = /sources.new/sources.old/"
-} > "$SERVE/smb.conf.new"
-mv -f "$SERVE/smb.conf.new" "$SERVE/smb.conf"
+} | write_atomic "$SERVE/smb.conf"
 echo "$want $([ -n "$other" ] && echo "$other")" > "$SERVE/.eras"
 log "serving $src_label$([ -n "$own_pe" ] && echo " (its own $own_pe deployment)") on $SERVER_IP: $mode mode, $want boot manager$([ -n "$other" ] && echo " ($other for the fallback list)")"
 exit 0

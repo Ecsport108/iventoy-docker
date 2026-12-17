@@ -23,7 +23,7 @@ This is the network boot Microsoft documents in [Configure a PXE server to load 
 - **Always current.** The container downloads the current Windows 11 release from Microsoft, with every edition of the consumer or the business (Enterprise) media, so your answer file picks the edition. Windows, the Intel drivers, the answer file and the enrollment token are checked at each start (or daily) and renewed when there's something newer. See [Windows 11](docs/windows-media.md) and [Updates](#updates).
 - **Bring your own files.** Use any `autounattend.xml`, serve your own Windows ISO, or serve a WinPE that runs its own deployment. See [The install](docs/answer-file.md) and [Your own ISO](docs/own-iso.md).
 - **Storage drivers for WinPE.** The current Intel RST/VMD drivers come straight from Intel, so WinPE sees NVMe disks on modern Intel machines. Add your own WinPE drivers (e.g. for a dock's network adapter) and files for the new Windows. See [Drivers for WinPE and custom files](docs/drivers.md).
-- **Entra enrollment package.** A bulk-enrollment `enroll.ppkg` that joins each device to Entra ID and Intune, renewed automatically. See [Entra enrollment package](docs/enrollment-package.md).
+- **Provisioning packages.** Drop in your own packages, such as an RMM's onboarding package, or let the container keep a bulk-enrollment package that joins each device to Entra ID and Intune, renewed automatically. Each is applied once the baseline is in place, then deleted from the device. See [Provisioning packages](docs/provisioning.md) and [Entra enrollment package](docs/enrollment-package.md).
 - **A baseline at first logon, then a hand-off.** Drivers (Windows Update, then the manufacturer's business tool), runtimes and your own baseline software, including Microsoft 365 Apps, are installed during the build for all users. From there, your management tools take over. See [Software at first logon](docs/software.md) and [Best practices](#best-practices).
 - **No vendor software from the firmware.** Programs that the firmware pushes into Windows (WPBT) are blocked. See [Software installs from firmware](docs/firmware-software.md).
 
@@ -31,7 +31,7 @@ This is the network boot Microsoft documents in [Configure a PXE server to load 
 
 - **[Schneegans unattend generator](https://schneegans.de/windows/unattend-generator/).** Paste the generator link instead of supplying a file: the container builds your answer file and keeps it in step with your settings. See [Answer file from a Schneegans generator link](docs/answer-file.md#answer-file-from-a-schneegans-generator-link).
 - **[OSDCloud](https://github.com/OSDeploy/OSD).** Network-boot an OSDCloud ISO with Secure Boot on, and it deploys as it would from a USB stick. See [Example: OSDCloud](docs/own-iso.md#example-osdcloud).
-- **[ImmyBot](https://www.immy.bot).** Put its provisioning package in the software folder and each device hands itself to ImmyBot after the build: the recommended route for multi-tenant. See [ImmyBot](docs/immybot.md).
+- **[ImmyBot](https://www.immy.bot).** Put its provisioning package in the provisioning folder and each device hands itself to ImmyBot after the build: the recommended route for multi-tenant. See [ImmyBot](docs/immybot.md).
 - **[Office Customization Tool](https://config.office.com/deploymentsettings).** Put its configuration file in the software folder and Microsoft 365 Apps installs during the build. See [Your software](docs/software.md#your-software).
 
 ## Install
@@ -72,7 +72,7 @@ Everything is set with environment variables (`-e NAME=value`); there is no web 
 | `WINDOWS_MEDIA` | `consumer` | `consumer` (Home, Pro, Education and variants) or `enterprise` (Enterprise, Pro, Education and variants): which Microsoft media to download | [Windows 11](docs/windows-media.md) |
 | `WINDOWS_LANG` | `en-us` | Media language | [Windows 11](docs/windows-media.md) |
 | `AUTOUNATTEND_URL` | *(empty)* | A Schneegans generator link: the container generates the answer file from it and keeps it current. It holds your local admin password, so mask it | [Answer file](docs/answer-file.md#answer-file-from-a-schneegans-generator-link) |
-| `PROVISIONING_PACKAGE` | `false` | `true`: keep a current bulk-enrollment `enroll.ppkg` that joins each device to Entra ID and Intune | [Entra enrollment package](docs/enrollment-package.md) |
+| `PROVISIONING_PACKAGE` | `false` | `true`: keep a current bulk-enrollment package (`entra-enrollment.ppkg`) in the provisioning folder that joins each device to Entra ID and Intune. One organization only | [Entra enrollment package](docs/enrollment-package.md) |
 | `OEM_DRIVERS` | `business` | `business`: the manufacturer's business update tool, or its driver pack. `all`: also the consumer tool where no business tool applies. `none`: neither. Windows Update drivers are always installed | [Software: drivers](docs/software.md#drivers) |
 | `CHIP_DRIVERS` | `false` | `true`: also install the Intel, NVIDIA and AMD driver tools for the hardware found | [Software: drivers](docs/software.md#drivers) |
 | `RUNTIMES` | `supported` | `supported`: runtimes their makers still support (Visual C++, .NET, Java and more). `all`: also older ones. `none`: no runtimes | [Software: runtimes](docs/software.md#runtimes) |
@@ -84,8 +84,9 @@ Everything is set with environment variables (`-e NAME=value`); there is no web 
 | `/config` | Everything the container keeps; allow about 25 GB. On start its files are given to `PUID:PGID` |
 | `/config/autoinstall` | Your answer file (`autounattend.xml`). See [the answer file](docs/answer-file.md) |
 | `/config/software` | Your software: `software.txt` and installer files for the first-logon stage. See [your software](docs/software.md#your-software) |
-| `/config/injection` | The driver and custom-file build; `custom/` holds your own WinPE drivers and `$OEM$` files. See [drivers](docs/drivers.md) |
-| `/config/provisioning` | Enrollment-package state (secret) |
+| `/config/provisioning` | Provisioning packages applied at the end of the build: yours, plus `entra-enrollment.ppkg` when `PROVISIONING_PACKAGE=true`. See [provisioning packages](docs/provisioning.md) |
+| `/config/injection` | `intel/`: the Intel storage drivers the container downloads. `custom/`: your own WinPE drivers and `$OEM$` files. See [drivers](docs/drivers.md) |
+| `/config/entra` | The enrollment package's stored sign-in (secret) |
 | `/config/boot-fallback` | Devices given the fallback boot manager automatically |
 | `/config/windows` | The Windows files the container downloads (`boot.wim`, `install.wim`, boot files) |
 | `/config/serve` | What is served (rebuilt as needed): `tftp/`, the `share/`, and the service settings |
@@ -103,8 +104,8 @@ Windows, the Intel drivers, the answer file and the enrollment token are checked
 
 - **A baseline, then your management tools.** WIMguardium is meant to establish your baseline: what every device needs before its first user signs in, such as your RMM or security agent, installed once from the [software folder](docs/software.md#your-software). Apps that differ by department, customer or user, and keeping everything patched, belong in your management tools:
   - **One organization: Entra and Intune.** Turn on the [Entra enrollment package](docs/enrollment-package.md) so each device joins Entra ID and Intune during the build, then let Intune's dynamic groups (by department, location or device type) target apps, policies, Wi-Fi, BitLocker and your RMM agent.
-  - **Several organizations: ImmyBot.** Leave the enrollment package off (it belongs to one tenant) and put your ImmyBot provisioning package in the software folder. ImmyBot takes over from the baseline with each customer's own deployments, including joining each customer's Entra tenant. See [ImmyBot](docs/immybot.md).
-- **Prefer winget, Store IDs and links over files.** They install the current release at every build; a dropped file stays at the version you put there. Use files only for what has no public source, such as line-of-business apps or a provisioning package.
+  - **Several organizations: ImmyBot.** Leave the enrollment package off (it belongs to one tenant) and put your ImmyBot provisioning package in the [provisioning folder](docs/provisioning.md). ImmyBot takes over from the baseline with each customer's own deployments, including joining each customer's Entra tenant. See [ImmyBot](docs/immybot.md).
+- **Prefer winget, Store IDs and links over files.** They install the current release at every build; a dropped file stays at the version you put there. Use files only for what has no public source, such as line-of-business apps.
 - **Deploy each thing from one place.** If Intune, ImmyBot or your RMM already deploys Microsoft 365 Apps or the manufacturer's driver tools, leave them out of the build (`OEM_DRIVERS=none` for driver tools).
 - **Set the primary user once a device is handed out.** Bulk-enrolled devices start without one, so Intune treats them as shared. In Intune, [change the primary user](https://learn.microsoft.com/en-us/intune/device-management/inventory-and-status/find-primary-user) to the person who uses the device. That turns on Company Portal self-service and user-targeted assignments, and makes that person the device's owner in Entra in place of the `package_` account. Leave truly shared devices without one.
 - **Clean up old package accounts.** With the enrollment package on, each 90-day token leaves a `package_<id>` account in Entra. A scheduled runbook can delete the expired ones; devices already joined aren't affected. See [Clean up old package accounts](docs/enrollment-package.md#clean-up-old-package-accounts).
@@ -112,7 +113,7 @@ Windows, the Intel drivers, the answer file and the enrollment token are checked
 
 ## Security
 
-- The share is **read-only**, for one user (`pxe`) with a random password generated on first start (`/config/.smb-password`). WinPE carries that password, so **any device that can network-boot from the container can read the share**: the answer file (with your local admin password), the enrollment package and your software folder (an RMM's provisioning package may carry its install key). That's the same exposure as any network install server. Keep the container on a build network, and remember the enrollment token's 90-day life.
+- The share is **read-only**, for one user (`pxe`) with a random password generated on first start (`/config/.smb-password`). WinPE carries that password, so **any device that can network-boot from the container can read the share**: the answer file (with your local admin password), your software folder and your provisioning packages (an enrollment token, or an RMM's install key). Devices delete each package once it's applied. That's the same exposure as any network install server. Keep the container on a build network, and remember the enrollment token's 90-day life.
 - The share answers only the container's own subnet (the one proxy DHCP reaches), speaks SMB 3 only and requires signing; no guest or anonymous access.
 - Nothing is served beyond the install: no web UI, no other shares.
 - **Capabilities.** Drop all and add back `NET_BIND_SERVICE` (the ports above), and `SETUID`, `SETGID`, `CHOWN` and `KILL` so the container can run its parts as their own users and stop them. That's less than Docker gives an ordinary container. Not privileged; `no-new-privileges` is set, and the root filesystem is read-only (in-memory folders hold the little that changes at run time). The proxy DHCP answers come from a small responder of this project's own (`wimguardium-proxydhcp`) on plain UDP sockets, so it needs no network-administration rights (`NET_ADMIN`, `NET_RAW`); dnsmasq only does TFTP.

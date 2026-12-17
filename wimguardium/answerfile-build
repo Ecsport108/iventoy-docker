@@ -24,7 +24,9 @@
 #   2  usage error.
 set -uo pipefail
 
-log(){ echo "[answerfile-build] $*" >&2; }
+LOG_TAG=answerfile-build
+for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/lib.sh; do
+  [ -f "$WG_LIB" ] && break; done; . "$WG_LIB"
 usage(){ sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
 
 wpbt=0 cmd=""
@@ -40,7 +42,7 @@ while [ $# -gt 0 ]; do
 done
 [ $# -eq 2 ] || usage
 f="$1" out="$2"
-[ -f "$f" ] || { log "WARNING: $f not found"; exit 1; }
+[ -f "$f" ] || { warn "$f not found"; exit 1; }
 
 PE_REBOOT='echo:wpeutil.exe reboot'        # the pe.cmd line the WPBT lines go before
 WPBT_PRINT='cmd.exe /c &gt;&gt;X:\pe.cmd (echo:call :print ^"Blocking software installs pushed by the firmware^")'
@@ -53,7 +55,7 @@ if [ -n "$cmd" ] && grep -qF '<FirstLogonCommands>' "$f"; then
 fi
 if [ "$wpbt" = 1 ]; then
   if grep -qF "$PE_REBOOT" "$f"; then wp=1
-  else log "WARNING: blocking firmware installers needs an answer file that installs through pe.cmd (Schneegans generator); $(basename "$f") does not, so firmware installers are not blocked"; fi
+  else warn "blocking firmware installers needs an answer file that installs through pe.cmd (Schneegans generator); $(basename "$f") does not, so firmware installers are not blocked"; fi
 fi
 [ "$flc" = 1 ] || [ "$wp" = 1 ] || exit 3
 
@@ -102,10 +104,10 @@ WP="$wp" MARK="$PE_REBOOT" WP1="$WPBT_PRINT" WP2="$WPBT_REG" awk '
     print ind "\t\t" drv
     print ind "\t</SynchronousCommand>"
   }
-  END { printf "%d %d\n", fc, wc > "/dev/stderr" }' "$f" > "$tmp" 2> "$stats" || { log "WARNING: could not edit $(basename "$f"); serving it unchanged"; exit 1; }
+  END { printf "%d %d\n", fc, wc > "/dev/stderr" }' "$f" > "$tmp" 2> "$stats" || { warn "could not edit $(basename "$f"); serving it unchanged"; exit 1; }
 read -r fc wc < "$stats" 2>/dev/null
 if { [ "$flc" = 1 ] && [ "${fc:-0}" != 1 ]; } || { [ "$wp" = 1 ] && [ "${wc:-0}" != 1 ]; }; then
-  log "WARNING: $(basename "$f") has an unexpected layout (FirstLogonCommands blocks: ${fc:-?}, pe.cmd reboot commands: ${wc:-?}); serving it unchanged"
+  warn "$(basename "$f") has an unexpected layout (FirstLogonCommands blocks: ${fc:-?}, pe.cmd reboot commands: ${wc:-?}); serving it unchanged"
   exit 1
 fi
 [ "$wp" = 1 ] && applied+=" wpbt"

@@ -1,10 +1,10 @@
 <#
 wimguardium-software.ps1 -- first-logon software stage for unattended Windows builds served by
-WIMguardium: drivers, runtimes and your own software.
+WIMguardium: drivers, runtimes, your own software, then your provisioning packages.
 
 Runs once, from the answer file's FirstLogon commands (WIMguardium inserts the call
-ahead of the answer file's own first-logon script, so it finishes before enrollment and
-the final restart). It never fails the build and never restarts the machine: every step
+ahead of the answer file's own first-logon commands, so it finishes before them, the
+final restart included). It never fails the build and never restarts the machine: every step
 logs and moves on. Everything is installed for all users.
 
   (always)            1. every applicable driver Windows Update offers (the baseline)
@@ -27,6 +27,9 @@ logs and moves on. Everything is installed for all users.
   -Runtimes none         no runtimes
   -Software           6. your software: C:\Windows\Setup\Software\software.txt (winget, Store
                          and download lines) and any installers dropped next to it
+  -Provisioning      7. your provisioning packages: C:\Windows\Setup\Provisioning\*.ppkg, the
+                         Entra enrollment package first (then the join is confirmed), the rest
+                         in name order; each is deleted once applied (they carry tokens or keys)
   -Include NAME       install these wimguardium-software.json entries whatever the hardware (testing)
 
 Built on other projects, downloaded at run time and not part of this one:
@@ -43,6 +46,7 @@ param(
     [switch]$Chip,
     [ValidateSet('none', 'supported', 'all')][string]$Runtimes = 'supported',
     [switch]$Software,
+    [switch]$Provisioning,
     [string[]]$Include = @()
 )
 
@@ -51,6 +55,7 @@ $ProgressPreference = 'SilentlyContinue'
 $LogDir = 'C:\ProgramData\Build'
 $Work = Join-Path $env:windir 'Temp\wimguardium-software'
 $SoftDir = Join-Path $env:windir 'Setup\Software'
+$ProvDir = Join-Path $env:windir 'Setup\Provisioning'
 New-Item -Path $LogDir, $Work -ItemType Directory -Force | Out-Null
 Start-Transcript -Path (Join-Path $LogDir 'Software.log') -Append | Out-Null
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -523,18 +528,7 @@ function Install-File([string]$Path, [string]$Switches, [bool]$Signed) {
             }
             catch { Step "  provisioning failed: $($_.Exception.Message)"; return $false }
         }
-        '.ppkg' {
-            # A provisioning package (e.g. an RMM's onboarding package, such as ImmyBot's): applied
-            # as at runtime, without prompts. Its own log goes next to the build log.
-            $plog = Join-Path $LogDir "ppkg-$([IO.Path]::GetFileNameWithoutExtension($Path))"
-            try {
-                Step "  applying provisioning package $name"
-                Install-ProvisioningPackage -PackagePath $Path -ForceInstall -QuietInstall -LogsDirectoryPath $plog -ErrorAction Stop | Out-Null
-                return $true
-            }
-            catch { Step "  applying failed: $($_.Exception.Message) (logs: $plog)"; return $false }
-        }
-        default { Step "  $name is not an installer this stage runs (msi, exe, msix, appx, ppkg, Office configuration xml)"; return $false }
+        default { Step "  $name is not an installer this stage runs (msi, exe, msix, appx, Office configuration xml)"; return $false }
     }
 }
 # Microsoft 365 Apps / Office: a configuration file (Office Deployment Tool XML, from Microsoft's
@@ -607,7 +601,7 @@ function Install-Link([string]$Url, [string]$Switches) {
     catch { Step "  download failed: $($_.Exception.Message)"; return $false }
 }
 # software.txt, top to bottom, then every installer in the folder the list did not name
-# (in name order, so a 01-, 02- prefix sets the order; provisioning packages after the rest).
+# (in name order, so a 01-, 02- prefix sets the order).
 function Install-YourSoftware {
     $list = Join-Path $SoftDir 'software.txt'
     $named = @{}; $active = 0
@@ -640,14 +634,47 @@ function Install-YourSoftware {
         Step "  $(if ($ok) { 'done' } else { 'not installed' })"
     }
     $files = @(Get-ChildItem -Path $SoftDir -File -ErrorAction SilentlyContinue |
-        Where-Object { ($_.Extension -in '.exe', '.msi', '.msix', '.msixbundle', '.appx', '.appxbundle', '.ppkg' -or ($_.Extension -eq '.xml' -and (Test-OfficeXml $_.FullName))) -and -not $named[$_.Name.ToLower()] } |
-        Sort-Object @{ Expression = { $_.Extension -eq '.ppkg' } }, Name)   # provisioning packages last: they hand the device to another tool
+        Where-Object { ($_.Extension -in '.exe', '.msi', '.msix', '.msixbundle', '.appx', '.appxbundle' -or ($_.Extension -eq '.xml' -and (Test-OfficeXml $_.FullName))) -and -not $named[$_.Name.ToLower()] } |
+        Sort-Object Name)
     foreach ($f in $files) {
         Step "Your software: $($f.Name)"
         $ok = Install-File $f.FullName $null $false
         Step "  $(if ($ok) { 'done' } else { 'not installed' })"
     }
     if (-not $active -and -not $files) { Step 'Your software: nothing in software.txt or the software folder' }
+}
+
+# Provisioning packages: applied as at runtime, without prompts, each with its own log next to
+# the build log. The Entra enrollment package goes first and the join is confirmed before the
+# rest (an RMM's package, for example) hands the device on. Each file is deleted once applied:
+# packages carry an enrollment token or an install key.
+$EnrollPackage = 'entra-enrollment.ppkg'
+function Test-EntraJoined { [bool]((dsregcmd.exe /status) -match '^\s*AzureAdJoined\s*:\s*YES') }
+function Install-ProvisioningPackages {
+    $pkgs = @(Get-ChildItem -Path $ProvDir -Filter '*.ppkg' -File -ErrorAction SilentlyContinue |
+        Sort-Object @{ Expression = { $_.Name -ne $EnrollPackage } }, Name)
+    if (-not $pkgs) { Step 'Provisioning packages: none'; return }
+    foreach ($p in $pkgs) {
+        $enroll = $p.Name -eq $EnrollPackage
+        Step "Provisioning package: $($p.Name)"
+        if ($enroll -and (Test-EntraJoined)) { Step '  already joined to Entra ID; not applied' }
+        else {
+            $plog = Join-Path $LogDir "ppkg-$($p.BaseName)"
+            try {
+                Install-ProvisioningPackage -PackagePath $p.FullName -ForceInstall -QuietInstall -LogsDirectoryPath $plog -ErrorAction Stop | Out-Null
+                Step '  applied'
+                if ($enroll) {
+                    $until = (Get-Date).AddMinutes(5)
+                    while (-not (Test-EntraJoined) -and (Get-Date) -lt $until) { Start-Sleep -Seconds 10 }
+                    if (Test-EntraJoined) { Step '  joined to Entra ID (Intune enrollment follows)' }
+                    else { Step "  not joined to Entra ID after 5 minutes; see dsregcmd /status and $plog" }
+                }
+            }
+            catch { Step "  applying failed: $($_.Exception.Message) (logs: $plog)" }
+        }
+        Remove-Item -LiteralPath $p.FullName -Force -ErrorAction SilentlyContinue
+    }
+    Remove-Item -LiteralPath $ProvDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # ---------------------------------------------------------------- device facts
@@ -694,6 +721,7 @@ for ($i = 0; $i -lt 60; $i++) {
 if (-not $online) {
     Step 'No internet connection: drivers, runtimes and downloads are skipped'
     if ($Software) { Install-YourSoftware }
+    if ($Provisioning) { Install-ProvisioningPackages }
     Done
 }
 
@@ -840,4 +868,7 @@ if ($problems) {
     $problems | Format-Table -AutoSize Class, FriendlyName, Status, InstanceId | Out-Host
 }
 else { Step 'Every present device has a working driver' }
+
+# ---- 7. your provisioning packages: the hand-off to your management tools, last
+if ($Provisioning) { Install-ProvisioningPackages }
 Done

@@ -17,7 +17,7 @@ RUN apt-get update \
       ca-certificates curl procps iproute2 \
       dnsmasq-base samba \
       wimtools cabextract xmlstarlet openssl osslsigncode \
-      p7zip-full zip unzip jq rsync libwin-hivex-perl libhivex-bin \
+      p7zip-full jq rsync libwin-hivex-perl libhivex-bin \
  && rm -rf /var/lib/apt/lists/*
 # Accounts: wimguardium (99:100, the default PUID:PGID) runs the builders and owns /config;
 # pxe is the install share's login (a system account, clear of the usual host user IDs
@@ -26,11 +26,12 @@ RUN ! getent passwd 99 \
  && useradd -u 99 -g 100 -M -d /config -s /usr/sbin/nologin wimguardium \
  && useradd -r -M -s /usr/sbin/nologin pxe
 
-# The services, the Windows, injection and enrollment package builders, the served
+# The services, the Windows, Intel driver and enrollment package builders, the served
 # answer-file copy and the first-logon software stage.
 COPY wimguardium/wimguardium-entrypoint wimguardium/wimguardium-stage wimguardium/wimguardium-watch wimguardium/wimguardium-proxydhcp /usr/local/bin/
 COPY wimguardium/winmedia-build wimguardium/winject-build wimguardium/ppkg-build wimguardium/answerfile-build \
      wimguardium/software/wimguardium-software-args wimguardium/software/office-config-check /usr/local/bin/
+COPY wimguardium/lib.sh /usr/local/lib/wimguardium/lib.sh
 COPY wimguardium/ms-root-2011.pem /usr/local/share/winmedia/ms-root-2011.pem
 COPY wimguardium/ppkg-template/ /usr/local/share/ppkg-template/
 COPY wimguardium/software/wimguardium-software.ps1 wimguardium/software/wimguardium-software.json /usr/local/share/wimguardium/

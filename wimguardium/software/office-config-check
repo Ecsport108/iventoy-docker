@@ -3,7 +3,10 @@
 # folder (made with Microsoft's Office Customization Tool, config.office.com) and warn about
 # settings that don't suit an unattended build. Read-only: the files are used as they are.
 # With no arguments: every .xml in $SOFTWARE_DIR (default /config/software).
-# Prints one line per finding, for the container log.
+# Logs one line per finding, for the container log.
+LOG_TAG=office
+for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/lib.sh; do
+  [ -f "$WG_LIB" ] && break; done; . "$WG_LIB"
 SOFTWARE_DIR="${SOFTWARE_DIR:-/config/software}"
 if [ $# -eq 0 ]; then
   mapfile -t files < <(find "$SOFTWARE_DIR" -maxdepth 1 -type f -iname '*.xml' 2>/dev/null | sort)
@@ -13,23 +16,23 @@ q() { xmlstarlet sel -t -v "$1" "$2" 2>/dev/null; }
 for f in "$@"; do
   n=$(basename "$f")
   if ! xmlstarlet val -q -w "$f" >/dev/null 2>&1; then
-    grep -qsi '<Configuration' "$f" && echo "WARNING: $n is not valid XML; the Office Deployment Tool will refuse it (its logs end up in C:\\ProgramData\\Build\\Office)"
+    grep -qsi '<Configuration' "$f" && warn "$n is not valid XML; the Office Deployment Tool will refuse it (its logs end up in C:\\ProgramData\\Build\\Office)"
     continue
   fi
   [ "$(q 'name(/*)' "$f")" = Configuration ] || continue   # some other XML file: not an Office one
   if [ "$(q 'count(/Configuration/Add/Product)' "$f")" = 0 ]; then
-    echo "WARNING: $n installs nothing (no <Add> with a <Product>)"
+    warn "$n installs nothing (no <Add> with a <Product>)"
     continue
   fi
   products=$(xmlstarlet sel -t -m '/Configuration/Add/Product' -v '@ID' -o ' ' "$f" 2>/dev/null)
   bits=$(q '/Configuration/Add/@OfficeClientEdition' "$f"); channel=$(q '/Configuration/Add/@Channel' "$f")
-  echo "$n: ${products% }${bits:+, ${bits}-bit}${channel:+, channel $channel}"
+  log "$n: ${products% }${bits:+, ${bits}-bit}${channel:+, channel $channel}"
   level=$(q '/Configuration/Display/@Level' "$f"); eula=$(q '/Configuration/Display/@AcceptEULA' "$f")
   [ "${level,,}" = none ] \
-    || echo "WARNING: $n shows Office setup's window during the build (Display Level is '${level:-Full}'; choose 'Off' for the installation display in the customization tool)"
+    || warn "$n shows Office setup's window during the build (Display Level is '${level:-Full}'; choose 'Off' for the installation display in the customization tool)"
   [ "${eula^^}" = TRUE ] \
-    || echo "WARNING: $n doesn't accept the license terms for users (AcceptEULA), so each user is asked at the first start of Office"
+    || warn "$n doesn't accept the license terms for users (AcceptEULA), so each user is asked at the first start of Office"
   src=$(q '/Configuration/Add/@SourcePath' "$f")
-  [ -z "$src" ] || echo "note: $n installs from $src, which every device must reach at first logon (without it, Office comes from Microsoft's CDN)"
+  [ -z "$src" ] || log "note: $n installs from $src, which every device must reach at first logon (without it, Office comes from Microsoft's CDN)"
 done
 exit 0

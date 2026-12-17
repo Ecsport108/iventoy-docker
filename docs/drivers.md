@@ -13,11 +13,11 @@ For each Intel generation it covers, it resolves that generation's *current* dri
 | `849936` | 12th–15th Gen + Core Ultra Series 1/2 | `iaStorVD` (VMD) |
 | `920456` | Core Ultra Series 3 | `iaStorVD21` (VMD) |
 
-WinPE loads every staged driver but only the one matching the booting machine binds, so stacking all generations is safe. VMD exists only on 11th-Gen-and-newer; the 8th–11th-Gen packages are the older SATA-RAID driver, relevant only if that firmware is in RAID mode. The pull is fail-safe: if anything about Intel's downloads changes, it logs why and keeps the last good set.
+WinPE loads every staged driver but only the one matching the booting machine binds, so stacking all generations is safe. VMD exists only on 11th-Gen-and-newer; the 8th–11th-Gen packages are the older SATA-RAID driver, relevant only if that firmware is in RAID mode. The pull is fail-safe: if anything about Intel's downloads changes, it logs why and keeps the last good set. The current set is in `/config/injection/intel/`.
 
 **Custom content** goes in `/config/injection/custom/`:
 - `$WinPEDriver$\<name>\`: extra drivers for WinPE (see below).
-- Anything else, e.g. `$OEM$\$$\Setup\Scripts\enroll.ppkg` (or let the [enrollment package option](enrollment-package.md) manage that one), is served from the install share for `pe.cmd` to copy into the new Windows.
+- `$OEM$\`: files for the new Windows, served from the install share for `pe.cmd` to copy in (`$OEM$\$$\` lands in `C:\Windows`). Provisioning packages have [their own folder](provisioning.md).
 
 ## Extra WinPE drivers
 

@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# ppkg-build -- keep a current Windows provisioning package (enroll.ppkg) that bulk-joins
+# ppkg-build -- keep a current Windows provisioning package (entra-enrollment.ppkg) that bulk-joins
 # devices to Microsoft Entra ID (and so auto-enrolls them in Intune), without Windows
 # Configuration Designer and without a Global Administrator.
 #
-# The bulk-token request uses the same undocumented Entra endpoint
+# The bulk-token request uses the same Entra endpoint
 # Windows Configuration Designer uses (login.microsoftonline.com/webapp/bulkaadjtoken).
 # Microsoft can change it at any time; when it fails, the current package is kept.
 #
-#   ppkg-build sync --state DIR --out-dir DIR [options]
+#   ppkg-build sync --state DIR --out FILE [options]
 #       Sign in once (device code, as a Device Enrollment Manager / Cloud Device
-#       Administrator account), keep that sign-in alive, and (re)build enroll.ppkg into
-#       <out-dir>/$OEM$/$$/Setup/Scripts/ whenever it is missing or near expiry.
+#       Administrator account), keep that sign-in alive, and (re)build the package at
+#       FILE whenever it is missing or near expiry.
 #       Exit: 0 package current, 2 waiting for sign-in (no package yet), 1 error.
 #   ppkg-build pack --bprt-file FILE --package-id GUID --out FILE [--template DIR]
 #       Build a .ppkg from the template and a bulk token (no network). Used by sync; also
@@ -36,8 +36,9 @@
 set -Eeuo pipefail
 umask 077
 
-log(){ echo "[ppkg $(date -u +%H:%M:%S)] $*" >&2; }
-die(){ echo "[ppkg] ERROR: $*" >&2; exit 1; }
+LOG_TAG=ppkg
+for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/lib.sh; do
+  [ -f "$WG_LIB" ] && break; done; . "$WG_LIB"
 
 CLIENT_ID="1b730954-1685-4b74-9bfd-dac224a7b894"   # public Microsoft client used by WCD-style tooling
 AUTH="https://login.microsoftonline.com/organizations/oauth2/v2.0"
@@ -45,7 +46,6 @@ BULK="https://login.microsoftonline.com/webapp/bulkaadjtoken"
 SCOPE="urn:ms-drs:enterpriseregistration.windows.net/.default offline_access openid profile"
 ROLE_GA="62e90394-69f5-4237-9190-012177145e10"      # Global Administrator (refused)
 ROLE_CDA="7698a772-787b-4ac8-901f-60d6b08affd2"     # Cloud Device Administrator (required)
-PPKG_REL='$OEM$/$$/Setup/Scripts/enroll.ppkg'
 
 for t in curl jq wimlib-imagex base64; do command -v "$t" >/dev/null 2>&1 || die "missing dependency: $t"; done
 
@@ -53,9 +53,6 @@ for t in curl jq wimlib-imagex base64; do command -v "$t" >/dev/null 2>&1 || die
 jwt_payload(){  # JWT on stdin -> decoded payload JSON on stdout
   local p; p=$(cut -d. -f2 | tr '_-' '/+'); while (( ${#p} % 4 )); do p+="="; done
   base64 -d <<<"$p" 2>/dev/null
-}
-atomic_write(){  # atomic_write FILE  (content on stdin)
-  local tmp="$1.tmp.$$"; cat > "$tmp" && mv -f "$tmp" "$1"
 }
 post_form(){  # post_form URL FORMFILE -> response body (HTTP errors are returned, not fatal)
   curl -sS --max-time 30 -X POST --data @"$2" "$1"
@@ -107,7 +104,7 @@ pack(){
   rm -f "$wlog"
   wimlib-imagex info "$part" --xml 2>/dev/null | tr -d '\000' | grep "<PACKAGEID>{$pid}</PACKAGEID>" >/dev/null \
     || { rm -f "$part"; die "pack: built package is missing its identity"; }
-  chmod 0644 "$part"   # winject only needs to read it
+  chmod 0644 "$part"   # served from the install share, so readable
   mv -f "$part" "$out"
 }
 
@@ -135,11 +132,11 @@ check_claims(){
 
 # save_tokens RESPONSE_FILE CLAIMS_JSON -> persist the (rotated) refresh token + access token
 save_tokens(){
-  jq -r '.access_token' "$1" | atomic_write "$AT"
+  jq -r '.access_token' "$1" | write_atomic "$AT"
   # Entra rotates the refresh token on every use; keep the previous one if none came back.
   local old=""; [ -f "$CRED" ] && old=$(cred_get refresh_token)
   jq -c --argjson c "$2" --arg t "$(date -u +%FT%TZ)" --arg old "$old" \
-     '{refresh_token: (.refresh_token // $old), upn: $c.upn, tid: $c.tid, saved: $t}' "$1" | atomic_write "$CRED"
+     '{refresh_token: (.refresh_token // $old), upn: $c.upn, tid: $c.tid, saved: $t}' "$1" | write_atomic "$CRED"
 }
 
 # signin WAIT_SECONDS -> 0 signed in; 2 not (yet); 3 refused
@@ -222,12 +219,12 @@ mint(){
   fi
   [ -f "$pending" ] || request_token "$days" "$pending" || return 1
 
-  jq -r '.bprt' "$pending" | atomic_write "$bprt"
+  jq -r '.bprt' "$pending" | write_atomic "$bprt"
   if ! ( pack --template "$TEMPLATE" --bprt-file "$bprt" --package-id "$(jq -r .package_id "$pending")" --out "$out" ); then
     rm -f "$bprt"; log "package build failed; the issued token is kept and reused next time"; return 1
   fi
   rm -f "$bprt"
-  jq -c --arg c "$(date -u +%FT%TZ)" '{package_id, account, expires, created: $c, tid}' "$pending" | atomic_write "$PKGJSON"
+  jq -c --arg c "$(date -u +%FT%TZ)" '{package_id, account, expires, created: $c, tid}' "$pending" | write_atomic "$PKGJSON"
   chmod 0644 "$PKGJSON"
   rm -f "$pending"
   log "new enrollment package built: account $(jq -r .account "$PKGJSON"), token expires $(jq -r .expires "$PKGJSON")"
@@ -265,18 +262,18 @@ request_token(){
   fi
   upn=$(jq -r '.id_token // empty' <<<"$data" | jwt_payload | jq -r '.upn // empty' 2>/dev/null || true)
   jq -c --arg p "$pid" --arg a "${upn:-package_$pid}" --arg e "$(date -u -d "+$days days" +%F)" --arg t "$(cred_get tid)" \
-     '{bprt: .refresh_token, package_id: $p, account: $a, expires: $e, tid: $t}' <<<"$data" | atomic_write "$pending"
+     '{bprt: .refresh_token, package_id: $p, account: $a, expires: $e, tid: $t}' <<<"$data" | write_atomic "$pending"
   log "bulk token issued: account ${upn:-package_$pid}, expires $(jq -r .expires "$pending")"
 }
 
 # ----------------------------------------------------------------- sync
 sync(){
-  local out_dir="" life=90 renew=30 wait=900
+  local out="" life=90 renew=30 wait=900
   TEMPLATE="/usr/local/share/ppkg-template"
   while [ $# -gt 0 ]; do
     case "$1" in
       --state)         STATE="$2"; shift 2;;
-      --out-dir)       out_dir="$2"; shift 2;;
+      --out)           out="$2"; shift 2;;
       --template)      TEMPLATE="$2"; shift 2;;
       --lifetime-days) life="$2"; shift 2;;
       --renew-days)    renew="$2"; shift 2;;
@@ -284,11 +281,11 @@ sync(){
       *) die "sync: unknown arg: $1";;
     esac
   done
-  [ -n "$STATE" ] && [ -n "$out_dir" ] || die "sync: need --state DIR and --out-dir DIR"
+  [ -n "$STATE" ] && [ -n "$out" ] || die "sync: need --state DIR and --out FILE"
   [ -d "$TEMPLATE" ] || die "sync: template '$TEMPLATE' not found"
   mkdir -p "$STATE"; chmod 0700 "$STATE"
   CRED="$STATE/credential.json"; AT="$STATE/.access_token"; PKGJSON="$STATE/package.json"
-  local out="$out_dir/$PPKG_REL" have=no left=-1 rc
+  local have=no left=-1 rc
   if [ -f "$out" ] && [ -f "$PKGJSON" ]; then
     have=yes
     left=$(( ( $(date -u -d "$(jq -r .expires "$PKGJSON") 00:00" +%s) - $(date -u +%s) ) / 86400 ))

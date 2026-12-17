@@ -13,7 +13,7 @@ It asks Microsoft's own Windows Update catalog for the current Windows 11 ESD, d
 
 `install.wim` carries every edition of its media, and your answer file picks the one to install. The share serves it as a link, not a second copy.
 
-The download takes a while the first time (about 6 GB); it runs in the background, and the container starts serving as soon as it's done. It relies on Microsoft's Windows Update catalog, which isn't a documented interface. If a build fails, the current files stay and the log says why.
+The download takes a while the first time (about 6 GB); it runs in the background, and the container starts serving as soon as it's done. The build is fail-safe: if anything about Microsoft's catalog changes or a download fails, the current files stay and the log says why.
 
 Need an ISO for a USB stick? Get it from [Microsoft](https://www.microsoft.com/software-download/windows11): WIMguardium doesn't make ISOs.
 

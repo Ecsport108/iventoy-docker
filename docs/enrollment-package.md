@@ -8,7 +8,7 @@ Set `PROVISIONING_PACKAGE=true` and the container keeps a current **`enroll.ppkg
 |---|---|---|
 | `PROVISIONING_PACKAGE` | `false` | `true` keeps a current bulk-enrollment `enroll.ppkg` in the install payload |
 
-The token request uses the same Entra endpoint Windows Configuration Designer uses, which Microsoft doesn't document. When a renewal fails, the container keeps the current package (it stays valid until its own expiry) and says so in the log.
+The token request is the one Windows Configuration Designer makes. Renewal is fail-safe: if it fails, the container keeps the current package (it stays valid until its own expiry) and says so in the log.
 
 **One-time setup.**
 

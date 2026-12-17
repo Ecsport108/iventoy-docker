@@ -13,7 +13,7 @@ For each Intel generation it covers, it resolves that generation's *current* dri
 | `849936` | 12th–15th Gen + Core Ultra Series 1/2 | `iaStorVD` (VMD) |
 | `920456` | Core Ultra Series 3 | `iaStorVD21` (VMD) |
 
-WinPE loads every staged driver but only the one matching the booting machine binds, so stacking all generations is safe. VMD exists only on 11th-Gen-and-newer; the 8th–11th-Gen packages are the older SATA-RAID driver, relevant only if that firmware is in RAID mode. The pull relies on Intel's download redirect and the packing of `SetupRST.exe`, neither of them documented. If either changes, the build fails safe: it logs and keeps the last good set.
+WinPE loads every staged driver but only the one matching the booting machine binds, so stacking all generations is safe. VMD exists only on 11th-Gen-and-newer; the 8th–11th-Gen packages are the older SATA-RAID driver, relevant only if that firmware is in RAID mode. The pull is fail-safe: if anything about Intel's downloads changes, it logs why and keeps the last good set.
 
 **Custom content** goes in `/config/injection/custom/`:
 - `$WinPEDriver$\<name>\`: extra drivers for WinPE (see below).

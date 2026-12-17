@@ -2,11 +2,11 @@
 
 # WIMguardium
 
-A containerized approach to network installs of Windows 11 that prioritizes automation and security. It uses Microsoft's own signed boot files, making it a first-party Secure Boot solution that needs no changes to out-of-the-box firmware settings (other than enabling PXE itself).
+A containerized approach to deploying Windows 11 over the network that prioritizes automation and security. It uses Microsoft's own signed boot files, making it a first-party Secure Boot solution that needs no changes to out-of-the-box firmware settings (other than enabling PXE itself).
 
 **Where it came from.** WIMguardium started as a simple iVentoy wrapper with bolted-on QoL features for unattended Windows installs. However, network installs of Windows don't need a third-party boot loader: Microsoft's own boot manager can do the job when it's staged properly. As the scope grew, and the focus shifted to compatibility and security, it became clear that a dedicated solution was warranted. So the project grew into its own install server. The name is a nod to the levitation charm and to Windows Imaging (`.wim`) files, which it lifts onto devices over the network.
 
-## How it works
+## Overview
 
 1. A device network-boots (UEFI). The container answers as **proxy DHCP**: your existing DHCP server still hands out the address, and the container only adds "boot `bootmgfw.efi` from me". It hands out no addresses.
 2. The device downloads **Microsoft's Windows boot manager** over TFTP. Its firmware checks the signature against its own Secure Boot keys, exactly as it does for Windows on its disk.
@@ -17,26 +17,20 @@ All of it comes from stock Windows 11 files that the container downloads from Mi
 
 ## Features
 
-- **First-party Secure Boot.** Devices boot Microsoft-signed files only. Both the 2023- and the 2011-signed boot manager are served, and devices that refuse one can get the other automatically. See [Boot managers](#boot-managers-and-secure-boot-certificates).
-- **Menu or zero-touch.** A device shows one *Install Windows* entry and waits for Enter, or installs straight away on a build network. See [Menu or zero-touch](#menu-or-zero-touch).
-- **Your answer file, or a generator link.** Use any `autounattend.xml`, or paste a Schneegans generator link and the container generates and refreshes the file. See [The install](#the-install).
-- **Current Windows 11.** The container downloads the current Windows 11 release from Microsoft, with every edition of the consumer or the business (Enterprise) media, so your answer file picks the edition. See [Windows 11](#windows-11).
-- **Bring your own ISO.** Serve a Windows ISO of your own instead, or a WinPE with its own deployment, such as one built with [OSDCloud](#example-osdcloud). See [Your own ISO](#your-own-iso).
+- **First-party Secure Boot.** Devices boot only Microsoft-signed files: no shim and no key enrollment. Both the 2023- and the 2011-signed boot managers are served, and a device that refuses one gets the other automatically. See [Boot managers](#boot-managers-and-secure-boot-certificates).
+- **Always current.** The container downloads the current Windows 11 release from Microsoft, with every edition of the consumer or the business (Enterprise) media, so your answer file picks the edition. Windows, the Intel drivers, the answer file and the enrollment token are checked at each start (or daily) and renewed when there's something newer. See [Windows 11](#windows-11) and [Updates](#updates).
+- **Bring your own files.** Use any `autounattend.xml`, serve your own Windows ISO, or serve a WinPE that runs its own deployment. See [The install](#the-install) and [Your own ISO](#your-own-iso).
 - **Storage drivers for WinPE.** The current Intel RST/VMD drivers come straight from Intel, so WinPE sees NVMe disks on modern Intel machines. Add your own WinPE drivers (e.g. for a dock's network adapter) and files for the new Windows. See [Drivers for WinPE and custom files](#drivers-for-winpe-and-custom-files).
-- **Entra enrollment package (optional).** A bulk-enrollment `enroll.ppkg` that joins each device to Entra ID and Intune, renewed automatically. See [Entra enrollment package](#optional-entra-enrollment-package).
-- **A baseline at first logon.** Drivers (Windows Update, then the manufacturer's business tool), runtimes, and your own baseline software, including Microsoft 365 Apps, all installed during the build for all users. See [Software at first logon](#software-at-first-logon).
-- **Hand-off to your management tools.** Enroll in Entra ID and Intune with the managed enrollment package, or drop an RMM's provisioning package, such as ImmyBot's, in the software folder to orchestrate what comes after the build (the recommended route for multi-tenant). See [Best practices](#best-practices).
+- **Entra enrollment package.** A bulk-enrollment `enroll.ppkg` that joins each device to Entra ID and Intune, renewed automatically. See [Entra enrollment package](#optional-entra-enrollment-package).
+- **A baseline at first logon, then a hand-off.** Drivers (Windows Update, then the manufacturer's business tool), runtimes and your own baseline software, including Microsoft 365 Apps, are installed during the build for all users. From there, your management tools take over. See [Software at first logon](#software-at-first-logon) and [Best practices](#best-practices).
 - **No vendor software from the firmware.** Programs that the firmware pushes into Windows (WPBT) are blocked. See [Software installs from firmware](#software-installs-from-firmware).
-- **Always current.** Windows, Intel drivers, answer file and enrollment token are checked at each start (or daily) and renewed when there's something newer. See [Updates](#updates).
 
-| | |
-|---|---|
-| Secure Boot | On, with Microsoft-signed files only: no shim, no key enrollment |
-| License | MIT (scripts); dnsmasq, Samba, wimlib and the other tools are unmodified Ubuntu packages under their own licenses |
-| What it boots | Windows installs: Microsoft's current release, or your ISO (including WinPE-based tools such as OSDCloud) |
-| Capabilities | 5, all within Docker's default set (Samba switches users per connection); read-only root filesystem; not privileged |
-| Web UI | None: everything is set by environment variables |
+## Supported integrations
 
+- **[Schneegans unattend generator](https://schneegans.de/windows/unattend-generator/).** Paste the generator link instead of supplying a file: the container builds your answer file and keeps it in step with your settings. See [Answer file from a Schneegans generator link](#answer-file-from-a-schneegans-generator-link).
+- **[OSDCloud](https://github.com/OSDeploy/OSD).** Network-boot an OSDCloud ISO with Secure Boot on, and it deploys as it would from a USB stick. See [Example: OSDCloud](#example-osdcloud).
+- **[ImmyBot](https://www.immy.bot).** Put its provisioning package in the software folder and each device hands itself to ImmyBot after the build: the recommended route for multi-tenant. See [Several organizations: ImmyBot](#several-organizations-immybot).
+- **[Office Customization Tool](https://config.office.com/deploymentsettings).** Put its configuration file in the software folder and Microsoft 365 Apps installs during the build. See [Your software](#your-software).
 ## Install
 
 The container needs:
@@ -67,7 +61,7 @@ docker run -d --name wimguardium --restart unless-stopped \
 
 The container takes over existing files when you change them. `0` (root) and the IDs of the container's own service accounts are refused.
 
-Settings are environment variables (`-e NAME=value`), described in the sections below. The first start downloads Windows from Microsoft (about 6 GB, in the background) and then serves it. The log ends with `network boot (proxy DHCP + TFTP) running`.
+Settings are environment variables (`-e NAME=value`), described in the sections below; there is no web UI. The first start downloads Windows from Microsoft (about 6 GB, in the background) and then serves it. The log ends with `network boot (proxy DHCP + TFTP) running`.
 
 Network-boot devices once, from the firmware's one-time boot menu (F12 or similar), and keep the disk first in the boot order.
 
@@ -437,3 +431,7 @@ The first-logon stage uses these projects at build time (none of their code is i
 - [OEMScout](https://github.com/consigcody94/OEMScout), consigcody94, MIT: the approach for the vendor support checks. A young project worth watching for deeper integration later.
 
 Answer files: Christoph Schneegans' [unattend generator](https://schneegans.de/windows/unattend-generator/). And thanks to [iVentoy](https://www.iventoy.com), where this project began.
+
+## License
+
+MIT (see [LICENSE](LICENSE)) for this project's own scripts. dnsmasq, Samba, wimlib and the other tools in the image are unmodified Ubuntu packages under their own licenses.

@@ -2,9 +2,11 @@
 
 # WIMguardium
 
-A containerized approach to deploying Windows 11 over the network that prioritizes automation and security. It uses Microsoft's own signed boot files, making it a first-party Secure Boot solution that needs no changes to out-of-the-box firmware settings (other than enabling PXE itself).
+A containerized approach to deploying Windows 11 over the network that prioritizes automation and security. It uses Microsoft's own signed boot files, making it a first-party Secure Boot solution that needs no changes to out-of-the-box firmware settings.\*
 
 **Where it came from.** WIMguardium started as a simple iVentoy wrapper with bolted-on QoL features for unattended Windows installs. However, network installs of Windows don't need a third-party boot loader: Microsoft's own boot manager can do the job when it's staged properly. As the scope grew, and the focus shifted to compatibility and security, it became clear that a dedicated solution was warranted. So the project grew into its own install server. The name is a nod to the levitation charm and to Windows Imaging (`.wim`) files, which it lifts onto devices over the network.
+
+<sub>\* Network boot (PXE) itself must be on. It is out of the box on many business models, but that varies by model, even within one brand. Where it's off, turn it on in the firmware setup: **Enable UEFI Network Stack** (Dell), **Network (PXE) Boot** (HP), **IPv4 Network Stack** (Lenovo), or **Network Stack** on most consumer motherboards.</sub>
 
 ## Overview
 
@@ -99,9 +101,9 @@ Windows, the Intel drivers, the answer file and the enrollment token are checked
 
 ## Best practices
 
-- **A baseline, not full deployment.** WIMguardium's job ends at a clean, current device handed to your management tools. The [software folder](docs/software.md#your-software) is meant for what every device needs before its first user signs in, such as your RMM or security agent. It installs once and is never updated by WIMguardium. Apps that differ by department, customer or user, and keeping everything patched, belong in your management tools.
-- **One organization: Entra and Intune.** Turn on the [Entra enrollment package](docs/enrollment-package.md) so each device joins Entra ID and Intune during the build, then let Intune's dynamic groups (by department, location or device type) target apps, policies, Wi-Fi, BitLocker and your RMM agent.
-- **Several organizations: ImmyBot.** Leave the enrollment package off (it belongs to one tenant) and put your ImmyBot provisioning package in the software folder. ImmyBot takes over from the baseline with each customer's own deployments. See [ImmyBot](docs/immybot.md).
+- **A baseline, then your management tools.** WIMguardium is meant to establish your baseline: what every device needs before its first user signs in, such as your RMM or security agent, installed once from the [software folder](docs/software.md#your-software). Apps that differ by department, customer or user, and keeping everything patched, belong in your management tools:
+  - **One organization: Entra and Intune.** Turn on the [Entra enrollment package](docs/enrollment-package.md) so each device joins Entra ID and Intune during the build, then let Intune's dynamic groups (by department, location or device type) target apps, policies, Wi-Fi, BitLocker and your RMM agent.
+  - **Several organizations: ImmyBot.** Leave the enrollment package off (it belongs to one tenant) and put your ImmyBot provisioning package in the software folder. ImmyBot takes over from the baseline with each customer's own deployments, including joining each customer's Entra tenant. See [ImmyBot](docs/immybot.md).
 - **Prefer winget, Store IDs and links over files.** They install the current release at every build; a dropped file stays at the version you put there. Use files only for what has no public source, such as line-of-business apps or a provisioning package.
 - **Deploy each thing from one place.** If Intune, ImmyBot or your RMM already deploys Microsoft 365 Apps or the manufacturer's driver tools, leave them out of the build (`OEM_DRIVERS=none` for driver tools).
 - **Set the primary user once a device is handed out.** Bulk-enrolled devices start without one, so Intune treats them as shared. In Intune, [change the primary user](https://learn.microsoft.com/en-us/intune/device-management/inventory-and-status/find-primary-user) to the person who uses the device. That turns on Company Portal self-service and user-targeted assignments, and makes that person the device's owner in Entra in place of the `package_` account. Leave truly shared devices without one.

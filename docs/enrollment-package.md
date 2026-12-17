@@ -4,6 +4,8 @@
 
 Set `PROVISIONING_PACKAGE=true` and the container keeps a current **`enroll.ppkg`** at `$OEM$\$$\Setup\Scripts\enroll.ppkg` in the install payload. That's a Windows provisioning package carrying a **bulk enrollment token**: applied on a new device (for example by your answer file's first-logon script), it joins the device to Microsoft Entra ID and, through MDM auto-enrollment, to Intune. Nobody has to run Windows Configuration Designer, and the token never lapses, because the container renews it.
 
+**For one organization.** The package joins devices to a single tenant. To build for several organizations, leave it off and let ImmyBot join each device to its customer's tenant with its **Join AzureAD** task (see [ImmyBot](immybot.md)).
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `PROVISIONING_PACKAGE` | `false` | `true` keeps a current bulk-enrollment `enroll.ppkg` in the install payload |
@@ -12,7 +14,7 @@ The token request is the one Windows Configuration Designer makes. Renewal is fa
 
 **One-time setup.**
 
-1. **In your tenant**, meet Microsoft's prerequisites in [Bulk enrollment for Windows devices](https://learn.microsoft.com/en-us/intune/device-enrollment/windows/create-bulk-package): automatic enrollment, the MDM user scope, and an MFA exclusion for the `package_*` accounts that devices join as (a dynamic group with the rule `user.userPrincipalName -startsWith "package_"` makes that easy). *Users may join devices to Microsoft Entra* must include those accounts too. For the container's sign-in, create a dedicated [Device Enrollment Manager](https://learn.microsoft.com/en-us/intune/device-enrollment/setup-enrollment-manager) account with the **Cloud Device Administrator** role and *no* tenant-wide admin role, and exclude it from MFA as well.
+1. **In your tenant**, meet Microsoft's prerequisites in [Bulk enrollment for Windows devices](https://learn.microsoft.com/en-us/intune/device-enrollment/windows/create-bulk-package): automatic enrollment, the MDM user scope, and an MFA exclusion for the `package_*` accounts that devices join as (a dynamic group with the rule `user.userPrincipalName -startsWith "package_"` makes that easy). *Users may join devices to Microsoft Entra* must include those accounts too. For the container's sign-in, create a dedicated [Device Enrollment Manager](https://learn.microsoft.com/en-us/intune/device-enrollment/setup-enrollment-manager) account with the **Cloud Device Administrator** role and *no* tenant-wide admin role, and exclude it from MFA as well. It needs an Intune licence ([Microsoft](https://learn.microsoft.com/en-us/intune/device-enrollment/setup-enrollment-manager): a user or device licence): **Microsoft Intune Plan 1 Device** covers it at minimal cost.
 2. **Start the container with `PROVISIONING_PACKAGE=true`** and watch its log. It prints a code: open `https://microsoft.com/devicelogin`, enter the code, and sign in as the enrollment account, ideally in a private browser window. **Global Administrator sign-ins are refused**, and so is any account without Cloud Device Administrator. Missed the 15-minute window? A new code appears about every 16 minutes until someone signs in.
 
 **After that it's automatic.** At every update check, the container:

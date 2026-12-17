@@ -125,22 +125,13 @@ The image holds scripts and standard Ubuntu packages, and no Windows media. Anyt
 
 ## Credits
 
-The container is built on these, all as unmodified Ubuntu packages:
-- [dnsmasq](https://thekelleys.org.uk/dnsmasq/doc.html): TFTP.
-- [Samba](https://www.samba.org): the install share.
-- [wimlib](https://wimlib.net): Windows images and provisioning packages.
-- [hivex](https://libguestfs.org/hivex.3.html): the boot configuration (BCD).
-- [osslsigncode](https://github.com/mtrojnar/osslsigncode): signature checks on the boot managers.
+Built on [dnsmasq](https://thekelleys.org.uk/dnsmasq/doc.html) (TFTP), [Samba](https://www.samba.org), [wimlib](https://wimlib.net), [hivex](https://libguestfs.org/hivex.3.html) and [osslsigncode](https://github.com/mtrojnar/osslsigncode), all as unmodified Ubuntu packages.
 
 The first-logon stage uses these projects at build time (none of their code is in this repository or the image; credit for the work goes to them):
 - [OSD PowerShell module](https://github.com/OSDeploy/OSD) (the engine behind OSDCloud), David Segura / Recast Software and contributors, GPL-3.0: Windows Update drivers, Dell and HP support checks, HP Image Assistant, OEM driver packs.
 - [LSUClient](https://github.com/jantari/LSUClient), jantari, MIT: Lenovo updates.
 - [Get-MSStoreInstaller](https://www.powershellgallery.com/packages/Get-MSStoreInstaller), MIT: Microsoft Store download links.
 - [OEMScout](https://github.com/consigcody94/OEMScout), consigcody94, MIT: the approach for the vendor support checks.
-
-Also with thanks to:
-- [Unattend generator](https://schneegans.de/windows/unattend-generator/), Christoph Schneegans: answer files.
-- [iVentoy](https://www.iventoy.com): where this project began.
 
 ## License
 

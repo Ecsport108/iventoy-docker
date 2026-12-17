@@ -95,7 +95,7 @@ On the container's own IP: 67, 4011 and 69/udp (proxy DHCP, TFTP) and 445/tcp (S
 
 ### Updates
 
-The image holds scripts and standard Ubuntu packages, and no Windows media. Anything that changes with Windows releases (Windows itself, the Intel drivers, the answer file, the enrollment token) is fetched or renewed by the container itself, when `AUTO_UPDATE_SCHEDULE` says. Every check is a no-op when nothing is newer, and whatever is newer reaches your next builds as soon as it's fetched. The image on `ghcr.io` is rebuilt weekly with current Ubuntu packages.
+Windows, the Intel drivers, the answer file and the enrollment token are checked by the running container, at start or daily with `AUTO_UPDATE_SCHEDULE`, and replaced only when something newer exists. Your next builds get it as soon as it's fetched. The container's own tools (Samba, dnsmasq and the other Ubuntu packages) are part of the image, which is rebuilt weekly on `ghcr.io` with their latest security fixes.
 
 ## Best practices
 

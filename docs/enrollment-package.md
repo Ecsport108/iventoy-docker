@@ -1,0 +1,47 @@
+# Entra enrollment package
+
+[← WIMguardium](../README.md)
+
+Set `PROVISIONING_PACKAGE=true` and the container keeps a current **`enroll.ppkg`** at `$OEM$\$$\Setup\Scripts\enroll.ppkg` in the install payload. That's a Windows provisioning package carrying a **bulk enrollment token**: applied on a new device (for example by your answer file's first-logon script), it joins the device to Microsoft Entra ID and, through MDM auto-enrollment, to Intune. Nobody has to run Windows Configuration Designer, and the token never lapses, because the container renews it.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PROVISIONING_PACKAGE` | `false` | `true` keeps a current bulk-enrollment `enroll.ppkg` in the install payload |
+
+The token request uses the same Entra endpoint Windows Configuration Designer uses, which Microsoft doesn't document. When a renewal fails, the container keeps the current package (it stays valid until its own expiry) and says so in the log.
+
+**One-time setup.**
+
+1. **In your tenant**, meet Microsoft's prerequisites in [Bulk enrollment for Windows devices](https://learn.microsoft.com/en-us/intune/device-enrollment/windows/create-bulk-package): automatic enrollment, the MDM user scope, and an MFA exclusion for the `package_*` accounts that devices join as (a dynamic group with the rule `user.userPrincipalName -startsWith "package_"` makes that easy). *Users may join devices to Microsoft Entra* must include those accounts too. For the container's sign-in, create a dedicated [Device Enrollment Manager](https://learn.microsoft.com/en-us/intune/device-enrollment/setup-enrollment-manager) account with the **Cloud Device Administrator** role and *no* tenant-wide admin role, and exclude it from MFA as well.
+2. **Start the container with `PROVISIONING_PACKAGE=true`** and watch its log. It prints a code: open `https://microsoft.com/devicelogin`, enter the code, and sign in as the enrollment account, ideally in a private browser window. **Global Administrator sign-ins are refused**, and so is any account without Cloud Device Administrator. Missed the 15-minute window? A new code appears about every 16 minutes until someone signs in.
+
+**After that it's automatic.** At every update check, the container:
+
+- renews its stored sign-in. Entra hands back a new one each time, so it never goes stale as long as the container checks at least once every 90 days.
+- requests a new **90-day** bulk token when the current one has 30 days or less left and builds `enroll.ppkg` from it.
+
+You only sign in again if the stored sign-in is revoked: the account's password is reset, its sessions are revoked, it's disabled, a policy starts forcing periodic sign-in, or the container is off for more than 90 days. The log then shows a new code, and the current package keeps working meanwhile.
+
+**Good to know.**
+
+- **Each renewal creates a new `package_<id>@yourdomain` account** in Entra (about four a year), and devices joined with that package are registered to it. The enrollment account can't delete users. See [Clean up old package accounts](#clean-up-old-package-accounts) for a scheduled cleanup.
+- **Secrets on disk:** the stored sign-in lives in `/config/provisioning/` (mode 700) and is included in your backups of `/config`. It can only create bulk tokens and join devices, not administer the tenant, which is why Global Admins are refused. The package itself carries the bulk token, so any device that can network-boot from the container can read it (see [Security](../README.md#security)).
+- **How the package is built:** a `.ppkg` is a WIM. The container fills a byte-exact copy of what Windows Configuration Designer writes for *Accounts → Azure (Authority + BPRT)* and packs it with `wimlib`. Nothing else is in the package: no device name, accounts or OOBE settings.
+- If you'd rather place your own `enroll.ppkg` under `injection/custom/`, leave this off. With it on, the managed package replaces a hand-placed one (the log notes it).
+
+## Clean up old package accounts
+
+With the enrollment package on, each 90-day token creates a new `package_<id>@yourdomain` account. An account older than 90 days belongs to an expired token, so no device can join with it any more. Microsoft [documents deleting the account](https://learn.microsoft.com/en-us/intune/device-enrollment/windows/create-bulk-package) as the way to revoke a package early; it doesn't document any effect on devices already joined with it. Deleted users [can be restored for 30 days](https://learn.microsoft.com/en-us/entra/fundamentals/users-restore), so try it on one old account first.
+
+Deleting users needs more than the enrollment account has, so run the cleanup outside the container, for example as a scheduled **Azure Automation** runbook. Give the automation account a [managed identity](https://learn.microsoft.com/en-us/azure/automation/enable-managed-identity-for-automation) with the Microsoft Graph application permission `User.ReadWrite.All` (it can change any non-admin user, so keep the automation account locked down) and the `Microsoft.Graph.Authentication` and `Microsoft.Graph.Users` modules:
+
+```powershell
+Connect-MgGraph -Identity -NoWelcome
+$cutoff = (Get-Date).ToUniversalTime().AddDays(-100)   # tokens last 90 days; 10 days' margin
+Get-MgUser -Filter "startswith(userPrincipalName,'package_')" -All -Property Id,UserPrincipalName,CreatedDateTime |
+    Where-Object { $_.UserPrincipalName -match '^package_[0-9a-f-]{36}@' -and $_.CreatedDateTime -lt $cutoff } |
+    ForEach-Object { Remove-MgUser -UserId $_.Id; "deleted $($_.UserPrincipalName) (created $($_.CreatedDateTime))" }
+```
+
+The current account is always younger than 90 days, so the cleanup never touches the package your builds use.
+

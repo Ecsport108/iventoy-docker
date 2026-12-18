@@ -10,9 +10,9 @@ A containerized approach to deploying Windows 11 over the network that prioritiz
 
 ## Overview
 
-1. A device network-boots (UEFI). The container answers as **proxy DHCP**: your existing DHCP server still hands out the address, and the container only adds "boot `bootmgfw.efi` from me". It hands out no addresses.
-2. The device downloads **Microsoft's Windows boot manager** over TFTP. Its firmware checks the signature against its own Secure Boot keys, exactly as it does for Windows on its disk.
-3. The boot manager loads **WinPE** (the Windows Setup environment) over TFTP, along with the drivers WinPE needs.
+1. A device network-boots (UEFI). The container answers as **proxy DHCP**: your existing DHCP server still hands out the address, and the container only adds "boot `wdsmgfw.efi` from me". It hands out no addresses.
+2. The device downloads Microsoft's **WDS network boot program**, which starts **Microsoft's Windows boot manager**, both over TFTP and just as a Windows Deployment Services server boots devices. Its firmware checks each signature against its own Secure Boot keys, exactly as it does for Windows on its disk.
+3. The boot manager loads **WinPE** (the Windows Setup environment) over TFTP, along with the drivers WinPE needs: 16 blocks per acknowledgement instead of one, several times faster. See [Faster WinPE download](docs/boot-managers.md#faster-winpe-download).
 4. WinPE connects to the container's **SMB share** and installs Windows from its `install.wim`, with your answer file, drivers and first-logon payload.
 
 This is the network boot Microsoft documents in [Configure a PXE server to load Windows PE](https://learn.microsoft.com/en-us/windows/deployment/configure-a-pxe-server-to-load-windows-pe): WIMguardium is the PXE responder, TFTP server and file share from that page, set up and kept current for you. All of it comes from stock Windows 11 files that the container downloads from Microsoft, or from an ISO you supply. Microsoft's files are never changed.

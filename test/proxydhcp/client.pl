@@ -1,6 +1,8 @@
 #!/usr/bin/perl
 # Test client for wimguardium-proxydhcp: plays a PXE firmware's proxy-DHCP exchange.
-# Usage: client.pl MAC ARCH  -> prints "offer ack FILE", "offer no-ack" or "no offer"
+# Usage: client.pl MAC ARCH  -> prints "offer ack FILE", "offer no-ack" or "no offer". When FILE is
+# WDS's network boot program (wdsmgfw*.efi) it plays that program too: a second request with
+# option 250, whose answer must carry options 250 and 252 -> "offer ack FILE handoff FILE2".
 use strict;
 use warnings;
 use Socket qw(:DEFAULT inet_aton inet_ntoa);
@@ -12,11 +14,11 @@ my $magic = pack('C4', 99, 130, 83, 99);
 my $guid = "\0" . ("\x11" x 16);
 my $vc = sprintf 'PXEClient:Arch:%05d:UNDI:003001', $arch;
 sub pkt {
-    my ($type, $ciaddr) = @_;
+    my ($type, $ciaddr, $extra) = @_;
     return pack('CCCC', 1, 1, 6, 0) . $xid . pack('nn', 0, 0x8000) . $ciaddr . ("\0" x 12)
          . $chaddr . ("\0" x 192) . $magic
          . pack('CCC', 53, 1, $type) . pack('CCn', 93, 2, $arch)
-         . pack('CC', 97, 17) . $guid . pack('CC', 60, length $vc) . $vc . chr(255);
+         . pack('CC', 97, 17) . $guid . pack('CC', 60, length $vc) . $vc . ($extra // '') . chr(255);
 }
 sub options {
     my $p = shift; my %o; my $i = 240;
@@ -61,4 +63,13 @@ unless ($ack) { print "offer no-ack\n"; exit 0 }
 (my $file = substr($ack, 108, 128)) =~ s/\0.*//s;
 (my $sname = substr($ack, 44, 64)) =~ s/\0.*//s;
 die "ack sname '$sname' is not the server address\n" unless $sname eq inet_ntoa($server);
-print "offer ack $file\n";
+if ($file !~ /^wdsmgfw/) { print "offer ack $file\n"; exit 0 }
+# WDS's network boot program asks again, with option 250 (the bytes wdsmgfw.efi sends).
+my $o250 = pack('H*', '0c01000d020800010200070e0100ff');
+send($u, pkt(3, inet_aton('10.99.0.2'), pack('CC', 250, length $o250) . $o250), 0, sockaddr_in(4011, $server));
+my ($ack2, $ao) = wait_reply($u, 5);
+unless ($ack2) { print "offer ack $file no-handoff\n"; exit 0 }
+die "handoff without option 250\n" unless defined $ao->{250};
+die "handoff option 252 is not \\Boot\\BCD\n" unless ($ao->{252} // '') eq "\\Boot\\BCD\0";
+(my $file2 = substr($ack2, 108, 128)) =~ s/\0.*//s;
+print "offer ack $file handoff $file2\n";

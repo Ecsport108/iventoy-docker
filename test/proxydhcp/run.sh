@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Checks wimguardium-proxydhcp end to end over a virtual cable between two network namespaces:
 # a 64-bit UEFI DISCOVER gets an offer, the port-4011 REQUEST gets the right boot file (the
-# default, then the fallback once the device is on the list), and a legacy-BIOS request gets
-# nothing. Needs root (namespaces) and perl. Usage: sudo bash test/proxydhcp/run.sh
+# default, then the fallback once the device is on the list), a legacy-BIOS request gets
+# nothing, and with WDS's network boot program served it comes first and is handed on.
+# Needs root (namespaces) and perl. Usage: sudo bash test/proxydhcp/run.sh
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 responder="$here/../../wimguardium/wimguardium-proxydhcp"
@@ -48,5 +49,11 @@ check "a listed device gets the fallback"      "offer ack bootmgfw-fallback.efi"
 check "legacy BIOS gets no answer"             "no offer" 52:54:00:00:00:03 0
 grep -q '^proxydhcp skip 52:54:00:00:00:03 legacy-BIOS$' "$work/log" \
   && echo "ok    legacy BIOS is logged" || { echo "FAIL  legacy BIOS not logged"; fail=1; }
+# With WDS's network boot program served, it comes first and is handed on to the boot manager.
+touch "$work/tftp/wdsmgfw.efi" "$work/tftp/wdsmgfw-fallback.efi"
+check "WDS start: its program, then the boot manager" "offer ack wdsmgfw.efi handoff bootmgfw.efi" 52:54:00:00:00:02 7
+check "WDS start for a listed device: the fallback pair" "offer ack wdsmgfw-fallback.efi handoff bootmgfw-fallback.efi" 52:54:00:00:00:01 7
+grep -q '^proxydhcp handoff 52:54:00:00:00:02 10.99.0.2 bootmgfw.efi$' "$work/log" \
+  && echo "ok    the handoff is logged" || { echo "FAIL  handoff not logged"; fail=1; }
 echo "--- responder log"; cat "$work/log"
 exit $fail

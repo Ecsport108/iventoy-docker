@@ -8,17 +8,24 @@
 #              -> DHCPOFFER: just "PXE server here" (server id, vendor class, the device's GUID)
 #   port 4011: device asks this server directly (DHCPREQUEST)
 #              -> DHCPACK: the boot file name and this server's address for TFTP
+# When the media has it, the first boot file is wdsmgfw.efi, the network boot program of
+# Microsoft's Windows Deployment Services (WDS). It asks this server once more on port 4011,
+# with WDS's option 250, and gets the answer a WDS server gives: option 250 "approved, go on",
+# option 252 the boot configuration, and the boot manager as the file. Started that way, the
+# boot manager loads WinPE with the TFTP window set in the boot configuration, several times
+# faster than one block at a time.
 # Ordinary UDP sockets only: no raw sockets, no network configuration, so no NET_ADMIN or
 # NET_RAW (binding ports 67 and 4011 needs NET_BIND_SERVICE, or unprivileged low ports).
 # Started as root, it binds the two ports and then runs as nobody.
 #
-# Which boot manager a device gets: bootmgfw-fallback.efi when its MAC address is in
-# FALLBACK_BOOT_MACS or has a file in /config/boot-fallback/ (and that file exists in the TFTP
-# folder), otherwise bootmgfw.efi.
+# Which boot manager a device gets: bootmgfw-fallback.efi (after wdsmgfw-fallback.efi) when its
+# MAC address is in FALLBACK_BOOT_MACS or has a file in /config/boot-fallback/ (and that file
+# exists in the TFTP folder), otherwise bootmgfw.efi (after wdsmgfw.efi).
 #
 # Writes one line per answer to stdout, read by wimguardium-watch:
 #   proxydhcp offer MAC
-#   proxydhcp boot MAC IP FILE
+#   proxydhcp boot MAC IP FILE        (a new network boot)
+#   proxydhcp handoff MAC IP FILE     (WDS's network boot program going on to the boot manager)
 #   proxydhcp skip MAC REASON
 #
 # Usage: wimguardium-proxydhcp SERVER_IP TFTP_ROOT
@@ -40,7 +47,7 @@ my %env_fallback = map { my $m = norm_mac($_); defined $m ? ($m => 1) : () }
 
 sub listen_udp {
     my $port = shift;
-    socket(my $s, PF_INET, SOCK_DGRAM, getprotobyname('udp')) or die "socket: $!\n";
+    socket(my $s, PF_INET, SOCK_DGRAM, 17) or die "socket: $!\n";
     setsockopt($s, SOL_SOCKET, SO_REUSEADDR, 1) or die "SO_REUSEADDR: $!\n";
     setsockopt($s, SOL_SOCKET, SO_BROADCAST, 1) or die "SO_BROADCAST: $!\n";
     # Port 67 must be bound to every address to hear broadcasts.
@@ -82,20 +89,21 @@ sub parse {  # BOOTP/DHCP packet -> hash, or undef
 
 sub opt { my ($code, $val) = @_; return pack('CC', $code, length $val) . $val }
 
-sub reply {  # reply REQUEST TYPE FILE -> packet
-    my ($d, $type, $file) = @_;
+sub reply {  # reply REQUEST TYPE [FILE [WDS]] -> packet
+    my ($d, $type, $file, $wds) = @_;
     my $p = pack('CCCC', 2, 1, 6, 0) . $d->{xid} . pack('nn', 0, $d->{flags} & 0x8000)
           . $d->{ciaddr} . ("\0" x 4) . $server . ("\0" x 4) . $d->{chaddr};
     my $sname = $type == 5 ? $server_ip : '';
     $p .= pack('a64', $sname) . pack('a128', $file // '') . $magic;
     $p .= opt(53, chr $type) . opt(54, $server) . opt(60, 'PXEClient');
     $p .= opt(97, $d->{opt}{97}) if defined $d->{opt}{97};
+    $p .= opt(250, pack('H*', '0b0101100400000001ff')) . opt(252, "\\Boot\\BCD\0") if $wds;
     $p .= chr(255);
     $p .= "\0" x (300 - length $p) if length $p < 300;
     return $p;
 }
 
-sub boot_file {
+sub boot_files {  # boot_files MAC -> (first boot file, boot manager)
     my $mac = shift;
     my $fallback = $env_fallback{$mac};
     if (!$fallback && opendir(my $dh, $fallback_dir)) {
@@ -107,7 +115,9 @@ sub boot_file {
         }
         closedir $dh;
     }
-    return ($fallback && -f "$tftp_root/bootmgfw-fallback.efi") ? 'bootmgfw-fallback.efi' : 'bootmgfw.efi';
+    my $sfx = ($fallback && -f "$tftp_root/bootmgfw-fallback.efi") ? '-fallback' : '';
+    my $bm = "bootmgfw$sfx.efi";
+    return ((-f "$tftp_root/wdsmgfw$sfx.efi" ? "wdsmgfw$sfx.efi" : $bm), $bm);
 }
 
 my %skipped;  # MAC -> time of the last "skip" line (one per device and hour)
@@ -148,10 +158,12 @@ while (1) {
             print "proxydhcp offer $d->{mac}\n";
         } else {
             next unless $type == 3;   # REQUEST to this server: answer where it came from
-            my $file = boot_file($d->{mac});
-            send($s4011, reply($d, 5, $file), 0, $from);
+            my ($first, $bm) = boot_files($d->{mac});
+            my $handoff = defined $d->{opt}{250};   # WDS's network boot program, already running
+            my $file = $handoff ? $bm : $first;
+            send($s4011, reply($d, 5, $file, $handoff), 0, $from);
             my (undef, $ip) = sockaddr_in($from);
-            print "proxydhcp boot $d->{mac} " . inet_ntoa($ip) . " $file\n";
+            print "proxydhcp " . ($handoff ? 'handoff' : 'boot') . " $d->{mac} " . inet_ntoa($ip) . " $file\n";
         }
     }
 }

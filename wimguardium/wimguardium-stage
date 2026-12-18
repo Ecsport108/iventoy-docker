@@ -7,8 +7,11 @@
 #   /config/serve/tftp/    (TFTP, read by the device's firmware and the Windows boot manager)
 #     bootmgfw.efi           the default boot manager (BOOT_MANAGER era)
 #     bootmgfw-fallback.efi  the other era's boot manager, for devices on the fallback list
+#     wdsmgfw.efi, wdsmgfw-fallback.efi  WDS's network boot program for each, offered first:
+#                            started by it, the boot manager loads WinPE with a TFTP window
 #     en-us/... .mui         their text resources (every language in the media)
-#     boot/bcd               the media's boot configuration: menu or auto, no Tools entries
+#     boot/bcd               the media's boot configuration: menu or auto, no Tools entries,
+#                            the TFTP window for WinPE
 #     boot/boot.sdi, efi/microsoft/boot/fonts/
 #     sources/boot.wim       the media's Windows Setup PE, plus \pxe\start.cmd, winpeshl.ini,
 #                            the served answer file and the WinPE drivers
@@ -40,6 +43,8 @@ STAGE_SRC="$CONFIG/firstlogon"               # the first-logon stage, from the e
 FALLBACK_DIR="$CONFIG/boot-fallback"         # devices given the fallback boot manager
 SMB_PASS_FILE="$CONFIG/.smb-password"
 BOOTMGR_GUID='{9dea862c-5cdd-4e70-acc1-f32b344d4795}'
+TFTP_WINDOW=16      # blocks per acknowledgement when the boot manager loads WinPE (RFC 7440)
+BASE_LAYOUT=2       # what extract_base keeps; a new value re-reads the media once
 
 LOG_TAG=wimguardium-stage
 for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/lib.sh; do
@@ -80,6 +85,7 @@ case ${#isos[@]} in
      src_stamp="iso $(stat -c '%n %s %Y' "$iso")" ;;
   *) log "several ISOs in the ISO folder; keep only the one to serve"; exit 3 ;;
 esac
+src_stamp="$src_stamp, layout $BASE_LAYOUT"
 # media_get DEST PATH...: copy files (wildcards allowed) out of the media, keeping their paths.
 # Paths are matched and written in lower case: Microsoft's retail media is lower case, but
 # ADK-built WinPE media (OSDCloud, MakeWinPEMedia) has EFI/Boot/bootx64.efi, Boot/boot.sdi, ...
@@ -112,8 +118,23 @@ signer_era(){  # signer_era FILE -> 2011 | 2023 | (nothing: not a Microsoft Wind
   esac
 }
 
+pick_signed(){  # pick_signed DEST NAME FILE...: each era's first FILE as DEST/<era>/NAME, with its text resources
+  local dest="$1" name="$2" f era lang img l; shift 2
+  for f in "$@"; do
+    [ -f "$f" ] || continue
+    era=$(signer_era "$f"); [ -n "$era" ] || continue
+    [ -f "$dest/$era/$name" ] && continue
+    mkdir -p "$dest/$era"; cp "$f" "$dest/$era/$name"
+    # Text resources: <lang>/<file>.mui next to it in WinPE.
+    for lang in "$(dirname "$f")"/*/; do
+      img="$lang$(basename "$f").mui"; [ -f "$img" ] || continue
+      l=$(basename "$lang" | tr 'A-Z' 'a-z'); mkdir -p "$dest/$era/mui/$l"; cp "$img" "$dest/$era/mui/$l/"
+    done
+  done
+}
+
 extract_base(){
-  local new="$SERVE/base.new" bi era f lang img
+  local new="$SERVE/base.new" bi era f
   rm -rf "$new"; mkdir -p "$new"
   log "reading $src_label"
   mkdir -p "$new/iso"
@@ -127,29 +148,22 @@ extract_base(){
   wimexport "$new/iso/sources/boot.wim" "$bi" "$new/winpe.wim" --boot >/dev/null \
     || { rm -rf "$new"; die "could not copy WinPE out of boot.wim"; }
   rm -f "$new/iso/sources/boot.wim"
-  # Boot managers. The media's bootx64.efi, and the copy Windows keeps in WinPE for the 2023
-  # certificates (EFI_EX), each with its text resources. Each is named by who signed it.
-  mkdir -p "$new/bm/2011" "$new/bm/2023" "$new/ex"
-  wimextract "$new/winpe.wim" 1 /Windows/Boot/EFI /Windows/Boot/EFI_EX --dest-dir="$new/ex" --no-acls >/dev/null 2>&1 || true
-  # WinPE's copies first: their language files sit next to them (the media's bootx64.efi has none).
-  for f in "$new/ex/EFI/bootmgfw.efi" "$new/ex/EFI_EX/bootmgfw_EX.efi" "$new/iso/efi/boot/bootx64.efi"; do
-    [ -f "$f" ] || continue
-    era=$(signer_era "$f"); [ -n "$era" ] || continue
-    [ -f "$new/bm/$era/bootmgfw.efi" ] && continue
-    cp "$f" "$new/bm/$era/bootmgfw.efi"
-    # Text resources: <lang>/<name>.mui next to the boot manager in WinPE.
-    for lang in "$(dirname "$f")"/*/; do
-      img="$lang$(basename "$f").mui"; [ -f "$img" ] || continue
-      mkdir -p "$new/bm/$era/mui/$(basename "$lang" | tr 'A-Z' 'a-z')"
-      cp "$img" "$new/bm/$era/mui/$(basename "$lang" | tr 'A-Z' 'a-z')/"
-    done
-  done
+  # Boot managers: the media's bootx64.efi, and the copy Windows keeps in WinPE for the 2023
+  # certificates (EFI_EX). WDS's network boot program likewise (PXE, PXE_EX). Each is named
+  # by who signed it. WinPE's copies first: their language files sit next to them (the media's
+  # bootx64.efi has none).
+  mkdir -p "$new/ex"
+  wimextract "$new/winpe.wim" 1 /Windows/Boot/EFI /Windows/Boot/EFI_EX /Windows/Boot/PXE /Windows/Boot/PXE_EX \
+    --dest-dir="$new/ex" --no-acls --nullglob >/dev/null 2>&1 || true
+  pick_signed "$new/bm" bootmgfw.efi "$new/ex/EFI/bootmgfw.efi" "$new/ex/EFI_EX/bootmgfw_EX.efi" "$new/iso/efi/boot/bootx64.efi"
+  pick_signed "$new/wds" wdsmgfw.efi "$new/ex/PXE/wdsmgfw.efi" "$new/ex/PXE_EX/wdsmgfw_EX.efi"
   rm -rf "$new/ex"
   [ -f "$new/bm/2011/bootmgfw.efi" ] || [ -f "$new/bm/2023/bootmgfw.efi" ] \
     || { rm -rf "$new"; die "no Microsoft-signed boot manager found in $src_label"; }
   for era in 2011 2023; do
-    if [ -f "$new/bm/$era/bootmgfw.efi" ]; then log "boot manager signed for the $era certificates: found"
-    else rmdir "$new/bm/$era/mui" "$new/bm/$era" 2>/dev/null; log "boot manager signed for the $era certificates: not in this media"; fi
+    if [ -f "$new/bm/$era/bootmgfw.efi" ]; then
+      log "boot manager signed for the $era certificates: found$([ -f "$new/wds/$era/wdsmgfw.efi" ] && echo ", with WDS's network boot program")"
+    else log "boot manager signed for the $era certificates: not in this media"; fi
   done
   # The install image goes straight into the share, swapped in below: linked to the built
   # one (no second copy), or copied out of your ISO.
@@ -192,16 +206,19 @@ if [ ! -f "$BASE/bm/$want/bootmgfw.efi" ]; then
   warn "the media has no boot manager for the $want certificates; serving the $other one to every device"
   want=$other; other=""
 elif [ ! -f "$BASE/bm/$other/bootmgfw.efi" ]; then other=""; fi
-put "$BASE/bm/$want/bootmgfw.efi" "$TFTP/bootmgfw.efi"
-if [ -n "$other" ]; then put "$BASE/bm/$other/bootmgfw.efi" "$TFTP/bootmgfw-fallback.efi"
-else rm -f "$TFTP/bootmgfw-fallback.efi"; fi
-for era_name in "$want:bootmgfw.efi" "$other:bootmgfw-fallback.efi"; do
-  era=${era_name%%:*} name=${era_name#*:}; [ -n "$era" ] || continue
-  for d in "$BASE/bm/$era/mui"/*/; do
-    [ -d "$d" ] || continue
-    put "$d$(ls "$d" | head -n1)" "$TFTP/$(basename "$d")/$name.mui"
+serve_signed(){  # serve_signed SRC ERA NAME: SRC/ERA's file and its text resources as NAME (none: removed)
+  local src="$BASE/$1/$2" name="$3" d
+  local file="$src/${name/-fallback/}"
+  if [ -z "$2" ] || [ ! -f "$file" ]; then rm -f "$TFTP/$name" "$TFTP"/*/"$name.mui"; return; fi
+  put "$file" "$TFTP/$name"
+  for d in "$src/mui"/*/; do
+    [ -d "$d" ] && put "$d$(ls "$d" | head -n1)" "$TFTP/$(basename "$d")/$name.mui"
   done
-done
+}
+serve_signed bm "$want" bootmgfw.efi
+serve_signed bm "$other" bootmgfw-fallback.efi
+serve_signed wds "$want" wdsmgfw.efi
+serve_signed wds "$other" wdsmgfw-fallback.efi
 put "$BASE/iso/boot/boot.sdi" "$TFTP/boot/boot.sdi"
 for f in "$BASE/iso/efi/microsoft/boot/fonts"/*; do [ -f "$f" ] && put "$f" "$TFTP/efi/microsoft/boot/fonts/$(basename "$f")"; done
 
@@ -211,6 +228,11 @@ utf16hex(){ printf '%s' "$1" | iconv -t UTF-16LE | od -An -v -tx1 | tr -s ' \n' 
 bcd=$(mktemp); cp "$BASE/iso/efi/microsoft/boot/bcd" "$bcd"
 def=$(hivexget "$bcd" "\\Objects\\$BOOTMGR_GUID\\Elements\\23000003" Element 2>/dev/null | tr -d '\0')
 [[ "$def" =~ ^\{[0-9a-f-]{36}\}$ ]] || { rm -f "$bcd"; die "the media's boot configuration has no default entry"; }
+# The RAM disk options of the WinPE entry: the GUID that opens its device element (11000001).
+g=$(hivexget "$bcd" "\\Objects\\$def\\Elements\\11000001" Element 2>/dev/null | head -c16 | od -An -v -tx1 | tr -d ' \n')
+ramdisk=""; [ ${#g} = 32 ] && ramdisk="{${g:6:2}${g:4:2}${g:2:2}${g:0:2}-${g:10:2}${g:8:2}-${g:14:2}${g:12:2}-${g:16:4}-${g:20:12}}"
+hivexget "$bcd" "\\Objects\\$ramdisk\\Elements\\32000004" Element >/dev/null 2>&1 \
+  || { ramdisk=""; warn "the media's boot configuration has no RAM disk options; WinPE loads without a TFTP window"; }
 {
   echo 'Windows Registry Editor Version 5.00'
   echo
@@ -220,6 +242,12 @@ def=$(hivexget "$bcd" "\\Objects\\$BOOTMGR_GUID\\Elements\\23000003" Element 2>/
   echo "[\\Objects\\$def\\Elements\\12000004]"
   echo "\"Element\"=hex(1):$(utf16hex "Install Windows (erases this computer's disk)"),00,00"
   echo
+  if [ -n "$ramdisk" ]; then
+    # The TFTP window for WinPE (element 0x35000008, RamdiskTftpWindowSize), used when WDS's
+    # network boot program started the boot manager.
+    echo "[\\Objects\\$ramdisk\\Elements\\35000008]"
+    printf '"Element"=hex(3):%02x,00,00,00,00,00,00,00\n\n' "$TFTP_WINDOW"
+  fi
   if [ "$mode" = menu ]; then
     # Show the menu and wait for someone to press Enter: nothing installs by itself.
     echo "[\\Objects\\$BOOTMGR_GUID\\Elements\\26000020]"; echo '"Element"=hex(3):01'; echo

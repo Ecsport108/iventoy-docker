@@ -23,3 +23,14 @@ Windows media carries both, and the container serves both:
 
 Then just network-boot the device again. If it refuses both, its Secure Boot keys are unusual (a firmware update, or *Restore factory keys* in its setup, usually fixes that); the log says so and takes it off the list. The automatic list is `/config/boot-fallback/`, one file per device; delete a file to take a device off early.
 
+## Faster WinPE download
+
+Plain TFTP sends one block and waits for the device to acknowledge it before sending the next, which holds WinPE (about 700 MB) to a few MB/s. The [TFTP window size option](https://www.rfc-editor.org/rfc/rfc7440.html) sends a run of blocks per acknowledgement instead. The Windows boot manager uses a window when the [WDS network boot program](https://learn.microsoft.com/en-us/windows/win32/wds/windows-deployment-services-network-boot-program) (`wdsmgfw.efi`) starts it, the way a Windows Deployment Services server boots devices.
+
+So the container offers `wdsmgfw.efi` first. It is in every Windows 11 media, signed for each certificate like the boot manager, and served in the same pairs: a device on the fallback list gets the other one of both. It asks the container where to go next and gets the answer a WDS server gives: the boot manager and its boot configuration, which sets a window of 16 blocks. In testing this loaded WinPE three to four times faster. Media without it (a custom WinPE, for example) boots the boot manager directly and loads WinPE one block at a time.
+
+The log shows which start a device got:
+
+```
+[pxe] 52:54:00:12:34:56: network boot, offered the 2023 boot manager (WDS start, fast WinPE download)
+```

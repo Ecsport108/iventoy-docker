@@ -4,10 +4,10 @@
 # AUTO_FALLBACK=true it also spots devices whose firmware refused the boot manager under
 # Secure Boot, and gives them the other one from their next network boot on.
 #
-# How a refusal shows: a device downloads bootmgfw.efi (clients first open each file just to
-# learn its size, then abort; dnsmasq logs that as "failed sending", and "sent" only for
-# complete downloads), then
-# its firmware checks the signature. If the check passes, the boot manager runs and at once
+# How a refusal shows: a device downloads wdsmgfw.efi or bootmgfw.efi (clients first open each
+# file just to learn its size, then abort; dnsmasq logs that as "failed sending", and "sent"
+# only for complete downloads), then its firmware checks the signature. If the check passes,
+# the boot manager runs (wdsmgfw.efi starts it within a second) and at once
 # asks for its boot configuration (\boot\bcd). A device that downloaded a boot manager but
 # asked for nothing within GRACE seconds was refused (or switched off at that moment, which
 # costs no more than one boot with the other boot manager).
@@ -71,7 +71,7 @@ while :; do
         set -- $line; mac=$3 ip=$4 f=$5
         ip_mac[$ip]=$mac; unset "ran[$ip]" "pend_t[$ip]" "pend_kind[$ip]"
         read -r def fb <<<"$(eras)"
-        say "$mac: network boot, offered the $([ "$f" = bootmgfw-fallback.efi ] && echo "$fb" || echo "$def") boot manager" ;;
+        say "$mac: network boot, offered the $([[ "$f" == *-fallback.efi ]] && echo "$fb" || echo "$def") boot manager$([[ "$f" == wdsmgfw* ]] && echo " (WDS start, fast WinPE download)")" ;;
       "proxydhcp skip "*)
         set -- $line
         say "$3: network boot ignored: not a 64-bit UEFI device (${4//-/ })" ;;
@@ -81,10 +81,11 @@ while :; do
       *"dnsmasq-tftp"*"sent "*" to "*)
         ip=${line##* to }
         case "$line" in
-          *"/bootmgfw.efi to "*|*"/bootmgfw-fallback.efi to "*)
-            # The running boot manager reads its own file again: not a new boot.
+          *"/bootmgfw.efi to "*|*"/bootmgfw-fallback.efi to "*|*"/wdsmgfw.efi to "*|*"/wdsmgfw-fallback.efi to "*)
+            # The running boot manager reads its own file again: not a new boot. (WDS's
+            # network boot program is checked by Secure Boot like the boot manager it starts.)
             if [ $(( $(date +%s) - ${ran[$ip]:-0} )) -ge $RERUN ]; then
-              k=default; [[ "$line" == *bootmgfw-fallback.efi* ]] && k=fallback
+              k=default; [[ "$line" == *-fallback.efi* ]] && k=fallback
               pend_t[$ip]=$(date +%s); pend_kind[$ip]=$k; unset "ran[$ip]"
             fi ;;
           *"/sources/boot.wim to "*)

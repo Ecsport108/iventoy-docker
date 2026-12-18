@@ -8,8 +8,10 @@
 #
 # Build from the repository root: docker build -t wimguardium .
 
-# CI passes Amazon's mirror of Docker's official images here when Docker Hub refuses the pull.
-ARG BASE=ubuntu:26.04
+# The newest Ubuntu LTS: a new LTS is picked up by the weekly build, which publishes only once
+# the tests pass on it. CI passes Amazon's mirror of Docker's official images here when Docker
+# Hub refuses the pull.
+ARG BASE=ubuntu:latest
 FROM ${BASE}
 
 RUN apt-get update \

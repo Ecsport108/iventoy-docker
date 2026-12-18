@@ -20,7 +20,9 @@
 #
 # Which boot manager a device gets: bootmgfw-fallback.efi (after wdsmgfw-fallback.efi) when its
 # MAC address is in FALLBACK_BOOT_MACS or has a file in /config/boot-fallback/ (and that file
-# exists in the TFTP folder), otherwise bootmgfw.efi (after wdsmgfw.efi).
+# exists in the TFTP folder), otherwise bootmgfw.efi (after wdsmgfw.efi). A device with a file in
+# /config/boot-direct/ (one whose WDS start stalled, see wimguardium-watch) gets the boot
+# manager straight away, without WDS's network boot program.
 #
 # Writes one line per answer to stdout, read by wimguardium-watch:
 #   proxydhcp offer MAC
@@ -38,6 +40,7 @@ my ($server_ip, $tftp_root) = @ARGV;
 die "usage: wimguardium-proxydhcp SERVER_IP TFTP_ROOT\n" unless $server_ip && $tftp_root;
 my $server = inet_aton($server_ip) or die "wimguardium-proxydhcp: bad server address $server_ip\n";
 my $fallback_dir = '/config/boot-fallback';
+my $direct_dir   = '/config/boot-direct';
 my $magic = pack('C4', 99, 130, 83, 99);
 STDOUT->autoflush(1);
 
@@ -103,20 +106,25 @@ sub reply {  # reply REQUEST TYPE [FILE [WDS]] -> packet
     return $p;
 }
 
+sub listed {  # listed DIR MAC: one of DIR's files names MAC ("<mac>" or "<mac>,...")
+    my ($dir, $mac) = @_;
+    opendir(my $dh, $dir) or return 0;
+    for my $f (grep { !/^\./ } readdir $dh) {
+        open(my $fh, '<', "$dir/$f") or next;
+        my $line = <$fh> // ''; close $fh; chomp $line;
+        my ($m) = split /,/, $line;
+        if (defined $m && (norm_mac($m) // '') eq $mac) { closedir $dh; return 1 }
+    }
+    closedir $dh;
+    return 0;
+}
+
 sub boot_files {  # boot_files MAC -> (first boot file, boot manager)
     my $mac = shift;
-    my $fallback = $env_fallback{$mac};
-    if (!$fallback && opendir(my $dh, $fallback_dir)) {
-        for my $f (grep { !/^\./ } readdir $dh) {
-            open(my $fh, '<', "$fallback_dir/$f") or next;
-            my $line = <$fh> // ''; close $fh;
-            my ($m) = split /,/, $line;
-            if (defined $m && (norm_mac($m) // '') eq $mac) { $fallback = 1; last }
-        }
-        closedir $dh;
-    }
+    my $fallback = $env_fallback{$mac} || listed($fallback_dir, $mac);
     my $sfx = ($fallback && -f "$tftp_root/bootmgfw-fallback.efi") ? '-fallback' : '';
     my $bm = "bootmgfw$sfx.efi";
+    return ($bm, $bm) if listed($direct_dir, $mac);
     return ((-f "$tftp_root/wdsmgfw$sfx.efi" ? "wdsmgfw$sfx.efi" : $bm), $bm);
 }
 

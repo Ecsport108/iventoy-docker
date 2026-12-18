@@ -1,10 +1,11 @@
 name: build
 
 # The image is a thin orchestrator: it contains no Windows media (it reads a Windows
-# ISO you supply, or builds one from Microsoft's catalog). So CI just builds and
-# publishes the image.
+# ISO you supply, or builds one from Microsoft's catalog). CI builds the image on the
+# newest Ubuntu LTS, tests it, and publishes it only when every test passes, as :latest
+# and as a dated tag (YYYY.MM.DD-<commit>) to go back to if a build misbehaves.
 #   on push      -> Dockerfile / script changes
-#   weekly       -> pick up base-image security patches
+#   weekly       -> pick up base-image security patches (and a new Ubuntu LTS)
 #   monthly      -> builder canary (dry-run of the Windows / Intel driver resolve)
 on:
   schedule:
@@ -35,11 +36,11 @@ jobs:
       # fall back to Amazon's mirror of the same official image.
       - name: Pull the base image
         run: |
-          base=ubuntu:26.04
+          base=ubuntu:latest
           for wait in 30 90 0; do
             docker pull -q "$base" && break
             if [ "$wait" = 0 ]; then
-              base=public.ecr.aws/docker/library/ubuntu:26.04
+              base=public.ecr.aws/docker/library/ubuntu:latest
               echo "::warning::Docker Hub refused the pull; using $base"
               docker pull -q "$base"
             else sleep "$wait"; fi
@@ -48,18 +49,50 @@ jobs:
 
       - name: Build
         run: |
+          tag=$(date -u +%Y.%m.%d)-${GITHUB_SHA::7}
+          echo "TAG=$tag" >> "$GITHUB_ENV"
           docker build --build-arg BASE="$BASE" \
             --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
             --label org.opencontainers.image.revision=${{ github.sha }} \
+            --label org.opencontainers.image.version="$tag" \
             -t wimguardium:ci .
+
+      # The tests run inside the image just built, against its own tools (dnsmasq, Perl,
+      # xmlstarlet). A failure stops the job here, before anything is published.
+      - name: Shell syntax
+        run: |
+          docker run --rm --entrypoint bash -v "$PWD:/src:ro" wimguardium:ci -c '
+            set -e
+            for f in lib.sh winmedia-build winject-build ppkg-build answerfile-build \
+                     software/wimguardium-software-args software/office-config-check \
+                     wimguardium-entrypoint wimguardium-stage wimguardium-watch; do
+              bash -n "/src/wimguardium/$f"; echo "ok  $f"
+            done
+            perl -c /src/wimguardium/wimguardium-proxydhcp'
+
+      - name: Shared library
+        run: docker run --rm --entrypoint bash -v "$PWD:/src:ro" wimguardium:ci /src/test/lib/run.sh
+
+      - name: Answer-file copy
+        run: docker run --rm --entrypoint bash -v "$PWD:/src:ro" wimguardium:ci /src/test/answerfile/run.sh
+
+      # Both need network namespaces, so the container is privileged (CI only).
+      - name: Proxy DHCP responder
+        run: docker run --rm --privileged --entrypoint bash -v "$PWD:/src:ro" wimguardium:ci /src/test/proxydhcp/run.sh
+
+      - name: Boot chain (responder, TFTP, watcher)
+        run: docker run --rm --privileged --entrypoint bash -v "$PWD:/src:ro" wimguardium:ci /src/test/bootchain/run.sh
 
       - name: Publish
         run: |
           set -euo pipefail
           echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           img="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/wimguardium"
-          docker tag wimguardium:ci "$img:latest"
-          docker push "$img:latest"
+          for t in "$TAG" latest; do
+            docker tag wimguardium:ci "$img:$t"
+            docker push "$img:$t"
+          done
+          echo "published $img:latest and $img:$TAG" >> "$GITHUB_STEP_SUMMARY"
 
       # GitHub disables scheduled workflows in public repos after 60 days without
       # repository activity. Keep this one alive.
@@ -130,38 +163,6 @@ jobs:
             --out "$RUNNER_TEMP/inj" --work "$RUNNER_TEMP/injwork" --dry-run 2>&1 | tee "$RUNNER_TEMP/inj.log"
           grep -q "driver page 849936 -> bucket" "$RUNNER_TEMP/inj.log" \
             || { echo "::error::Intel driver page 849936 did not resolve to a download bucket (Intel changed their CDN?)"; exit 1; }
-
-  # Scripts: syntax of every shell script, the served answer-file copy
-  # (firmware-installer block, first-logon command) against a synthetic
-  # Schneegans-like answer file, and wimguardium's proxy DHCP exchange between two network
-  # namespaces. Monitoring only -- it does not gate the image.
-  scripts:
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Shell syntax
-        run: |
-          set -euo pipefail
-          for f in wimguardium/lib.sh wimguardium/winmedia-build wimguardium/winject-build wimguardium/ppkg-build wimguardium/answerfile-build \
-                   wimguardium/software/wimguardium-software-args wimguardium/software/office-config-check \
-                   wimguardium/wimguardium-entrypoint wimguardium/wimguardium-stage wimguardium/wimguardium-watch; do
-            bash -n "$f" && echo "ok  $f"
-          done
-
-      - name: Shared library
-        run: bash test/lib/run.sh
-
-      - name: Answer-file copy
-        run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends xmlstarlet
-          bash test/answerfile/run.sh
-
-      - name: Proxy DHCP responder (wimguardium)
-        run: |
-          perl -c wimguardium/wimguardium-proxydhcp
-          sudo bash test/proxydhcp/run.sh
 
   # Enrollment-package builder: build a .ppkg on Linux from the template with a dummy
   # token, then have Windows itself parse it. Catches template/format regressions

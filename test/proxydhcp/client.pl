@@ -1,13 +1,22 @@
 #!/usr/bin/perl
 # Test client for wimguardium-proxydhcp: plays a PXE firmware's proxy-DHCP exchange.
-# Usage: client.pl MAC ARCH  -> prints "offer ack FILE", "offer no-ack" or "no offer". When FILE is
-# WDS's network boot program (wdsmgfw*.efi) it plays that program too: a second request with
-# option 250, whose answer must carry options 250 and 252 -> "offer ack FILE handoff FILE2".
+# Usage: client.pl MAC ARCH [IP] [MODE]
+#   -> prints "offer ack FILE", "offer no-ack" or "no offer". When FILE is WDS's network boot
+#   program (wdsmgfw*.efi) it plays that program too: a second request with option 250, whose
+#   answer must carry options 250 and 252 -> "offer ack FILE handoff FILE2".
+# IP: the device's address (default 10.99.0.2). MODE adds the TFTP downloads a device makes
+# (from the address in the answer; a size probe first, as firmware does):
+#   refuse   the first file, then nothing (as if Secure Boot refused it)
+#   stall    with a WDS start: also the handoff and the boot manager, then nothing
+#   install  also \boot\bcd and \sources\boot.wim (blocks of 1456 bytes, 16 per ack, as the
+#            boot manager does when started through WDS); prints " winpe MD5" at the end
 use strict;
 use warnings;
 use Socket qw(:DEFAULT inet_aton inet_ntoa);
 
-my ($mac, $arch) = @ARGV;
+my ($mac, $arch, $ip, $mode) = @ARGV;
+$ip //= '10.99.0.2'; $mode //= '';
+my $me = inet_aton($ip);
 my $chaddr = pack('H12', join '', split /:/, $mac) . ("\0" x 10);
 my $xid = pack('N', int rand 0xffffffff);
 my $magic = pack('C4', 99, 130, 83, 99);
@@ -56,20 +65,76 @@ die "offer does not echo the GUID\n" unless ($oo->{97} // '') eq $guid;
 my $server = substr($offer, 20, 4);   # siaddr
 
 socket(my $u, PF_INET, SOCK_DGRAM, 17) or die $!;
-bind($u, sockaddr_in(4011, INADDR_ANY)) or die "bind 4011: $!";
-send($u, pkt(3, inet_aton('10.99.0.2')), 0, sockaddr_in(4011, $server));
+bind($u, sockaddr_in(4011, $me)) or die "bind 4011: $!";
+send($u, pkt(3, $me), 0, sockaddr_in(4011, $server));
 my ($ack) = wait_reply($u, 5);
 unless ($ack) { print "offer no-ack\n"; exit 0 }
 (my $file = substr($ack, 108, 128)) =~ s/\0.*//s;
 (my $sname = substr($ack, 44, 64)) =~ s/\0.*//s;
 die "ack sname '$sname' is not the server address\n" unless $sname eq inet_ntoa($server);
-if ($file !~ /^wdsmgfw/) { print "offer ack $file\n"; exit 0 }
+my $out = "offer ack $file";
+if ($mode) {
+    tftp($file, 0, 0, 1); tftp($file);
+    if ($mode eq 'refuse') { print "$out\n"; exit 0 }
+}
+if ($file !~ /^wdsmgfw/) {
+    winpe() if $mode eq 'install';
+    print "$out\n"; exit 0;
+}
 # WDS's network boot program asks again, with option 250 (the bytes wdsmgfw.efi sends).
 my $o250 = pack('H*', '0c01000d020800010200070e0100ff');
-send($u, pkt(3, inet_aton('10.99.0.2'), pack('CC', 250, length $o250) . $o250), 0, sockaddr_in(4011, $server));
+send($u, pkt(3, $me, pack('CC', 250, length $o250) . $o250), 0, sockaddr_in(4011, $server));
 my ($ack2, $ao) = wait_reply($u, 5);
 unless ($ack2) { print "offer ack $file no-handoff\n"; exit 0 }
 die "handoff without option 250\n" unless defined $ao->{250};
 die "handoff option 252 is not \\Boot\\BCD\n" unless ($ao->{252} // '') eq "\\Boot\\BCD\0";
 (my $file2 = substr($ack2, 108, 128)) =~ s/\0.*//s;
-print "offer ack $file handoff $file2\n";
+$out .= " handoff $file2";
+if ($mode) {
+    tftp($file2, 0, 0, 1); tftp($file2);
+    winpe() if $mode eq 'install';
+}
+print "$out\n";
+
+sub winpe {
+    tftp('\\boot\\bcd');
+    $out .= ' winpe ' . tftp('\\sources\\boot.wim', 1456, 16);
+}
+
+# tftp NAME [BLKSIZE WINDOW PROBE] -> MD5 of the file. PROBE: learn the size, then abort.
+sub tftp {
+    my ($name, $blk, $win, $probe) = @_;
+    $blk ||= 512; $win ||= 1;
+    socket(my $t, PF_INET, SOCK_DGRAM, 17) or die $!;
+    bind($t, sockaddr_in(0, $me)) or die "bind: $!";
+    my $opts = '';
+    $opts .= "tsize\0" . "0\0" if $probe;
+    $opts .= "blksize\0$blk\0" if $blk != 512;
+    $opts .= "windowsize\0$win\0" if $win != 1;
+    send($t, pack('n', 1) . "$name\0octet\0$opts", 0, sockaddr_in(69, $server));
+    my ($peer, $data, $last, $tries) = (undef, '', 0, 0);
+    my $ack = sub { send($t, pack('nn', 4, $last & 0xffff), 0, $peer) };
+    while (1) {
+        my $rin = ''; vec($rin, fileno($t), 1) = 1;
+        unless (select(my $r = $rin, undef, undef, 1)) {
+            die "tftp $name: timed out\n" if ++$tries > 5 || !$peer;
+            $ack->(); next;
+        }
+        $peer = recv($t, my $p, 65536, 0); $tries = 0;
+        my $op = unpack('n', $p);
+        die "tftp $name: error " . substr($p, 4) . "\n" if $op == 5;
+        if ($op == 6) {   # OACK: the server took our options
+            if ($probe) { send($t, pack('nn', 5, 0) . "User aborted the transfer\0", 0, $peer); return }
+            $ack->(); next;
+        }
+        next unless $op == 3;
+        my $n = unpack('n', substr($p, 2, 2));
+        if ($n != (($last + 1) & 0xffff)) { $ack->(); next }   # out of order: ask again from the last good block
+        $data .= substr($p, 4); $last++;
+        my $end = length($p) - 4 < $blk;
+        $ack->() if $end || $last % $win == 0;
+        last if $end;
+    }
+    require Digest::MD5;
+    return Digest::MD5::md5_hex($data);
+}

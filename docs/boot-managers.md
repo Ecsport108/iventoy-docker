@@ -34,3 +34,12 @@ The log shows which start a device got:
 ```
 [pxe] 52:54:00:12:34:56: network boot, offered the 2023 boot manager (WDS start, fast WinPE download)
 ```
+
+If a device runs WDS's program but its boot manager then stops before asking for its boot configuration, the container gives that device the boot manager directly from its next network boot. It still installs; only its WinPE download is slower. This needs no setting:
+
+```
+[pxe] 10.0.20.57 (52:54:00:12:34:56): WDS's network boot program started the boot manager, which asked for nothing more
+[pxe]   it gets the boot manager directly from its next network boot (added to the direct-boot list;
+```
+
+That list is `/config/boot-direct/`, one file per device. Its entries expire after `FALLBACK_EXPIRY_DAYS`, like the fallback list's; delete a file to try a device with the WDS start again sooner.

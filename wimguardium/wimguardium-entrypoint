@@ -20,7 +20,8 @@
 #   AUTO_FALLBACK         false     -> true: a device whose Secure Boot refuses the boot
 #                                      manager gets the other one from its next network
 #                                      boot (FALLBACK_EXPIRY_DAYS later it is tried again)
-#   FALLBACK_EXPIRY_DAYS  30
+#   FALLBACK_EXPIRY_DAYS  30        -> also how long a device whose WDS start stalled boots
+#                                      without it (see docs/boot-managers.md)
 #   AUTO_UPDATE_SCHEDULE  ""        -> HHMM: also re-check everything daily at that time
 #   PUID, PGID            99, 100   -> the user and group that own /config
 #   AUTOUNATTEND_URL, WINDOWS_MEDIA, WINDOWS_LANG, PROVISIONING_PACKAGE,
@@ -48,6 +49,7 @@ STAGE_TOOLS=/usr/local/share/wimguardium/wimguardium-software.json   # vendor to
 SOFTWARE_DIR="$CONFIG/software"          # your software: software.txt + dropped installers
 SERVE="$CONFIG/serve"
 FALLBACK_DIR="$CONFIG/boot-fallback"
+DIRECT_DIR="$CONFIG/boot-direct"
 SMB_PASS_FILE="$CONFIG/.smb-password"
 
 
@@ -63,7 +65,7 @@ prepare_config() {
 probe="$CONFIG/.write-test.$$"
 (: > "$probe") 2>/dev/null || die "$CONFIG is not writable by user $BUILDER_UID"
 rm -f "$probe"
-mkdir -p "$ISO_DIR" "$INJECT_SRC" "$AUTOINSTALL_DIR" "$SOFTWARE_DIR" "$PROVISIONING_DIR" "$SERVE" "$FALLBACK_DIR"
+mkdir -p "$ISO_DIR" "$INJECT_SRC" "$AUTOINSTALL_DIR" "$SOFTWARE_DIR" "$PROVISIONING_DIR" "$SERVE" "$FALLBACK_DIR" "$DIRECT_DIR"
 # A starting software.txt: every line commented out, so it installs nothing until edited.
 [ -e "$SOFTWARE_DIR/software.txt" ] || cat > "$SOFTWARE_DIR/software.txt" <<'EOF'
 # Your software, installed for all users at the first logon of every build (after drivers
@@ -294,12 +296,14 @@ services() {
   if [ "$(sum_of "$SERVE/smb.conf")" != "$smb_sum" ] || { ! smbd_running && [ "$now" -ge "$smb_retry" ]; }; then start_smbd; fi
   if [ "$(netboot_sum)" != "$dns_sum" ] || { ! netboot_running && [ "$now" -ge "$dns_retry" ]; }; then start_netboot; fi
 }
-expire_fallback() {  # fallback entries the watcher added expire, so a device is retried later
-  local days="${FALLBACK_EXPIRY_DAYS:-30}"
+expire_fallback() {  # list entries the watcher added expire, so a device is retried later
+  local days="${FALLBACK_EXPIRY_DAYS:-30}" d
   [[ "$days" =~ ^[0-9]+$ ]] || days=30
-  if [ -n "$(find "$FALLBACK_DIR" -type f -mtime +"$days" 2>/dev/null | head -n1)" ]; then
-    find "$FALLBACK_DIR" -type f -mtime +"$days" -print -delete | sed 's#.*/#[wimguardium] fallback entry expired: #' >&2
-  fi
+  for d in "$FALLBACK_DIR" "$DIRECT_DIR"; do
+    if [ -n "$(find "$d" -type f -mtime +"$days" 2>/dev/null | head -n1)" ]; then
+      find "$d" -type f -mtime +"$days" -print -delete | sed "s#.*/#[wimguardium] ${d##*/} entry expired: #" >&2
+    fi
+  done
 }
 
 # ---------------------------------------------------------------- unprivileged parts

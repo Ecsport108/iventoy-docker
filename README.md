@@ -88,6 +88,7 @@ Everything is set with environment variables (`-e NAME=value`); there is no web 
 | `/config/injection` | `intel/`: the Intel storage drivers the container downloads. `custom/`: your own WinPE drivers and `$OEM$` files. See [drivers](docs/drivers.md) |
 | `/config/entra` | The enrollment package's stored sign-in (secret) |
 | `/config/boot-fallback` | Devices given the fallback boot manager automatically |
+| `/config/boot-direct` | Devices given the boot manager without the WDS start, after it stalled on them. See [Faster WinPE download](docs/boot-managers.md#faster-winpe-download) |
 | `/config/windows` | The Windows files the container downloads (`boot.wim`, `install.wim`, boot files) |
 | `/config/serve` | What is served (rebuilt as needed): `tftp/`, the `share/`, and the service settings |
 | `/iso` | Optional, read-only is fine: your own ISO, served instead. See [your own ISO](docs/own-iso.md) |
@@ -98,7 +99,9 @@ On the container's own IP: 67, 4011 and 69/udp (proxy DHCP, TFTP) and 445/tcp (S
 
 ### Updates
 
-Windows, the Intel drivers, the answer file and the enrollment token are checked by the running container, at start or daily with `AUTO_UPDATE_SCHEDULE`, and replaced only when something newer exists. Your next builds get it as soon as it's fetched. The container's own tools (Samba, dnsmasq and the other Ubuntu packages) are part of the image, which is rebuilt weekly on `ghcr.io` with their latest security fixes.
+Windows, the Intel drivers, the answer file and the enrollment token are checked by the running container, at start or daily with `AUTO_UPDATE_SCHEDULE`, and replaced only when something newer exists. Your next builds get it as soon as it's fetched. The container's own tools (Samba, dnsmasq and the other Ubuntu packages) are part of the image. It is rebuilt weekly on the newest Ubuntu LTS with their latest security fixes, and published to `ghcr.io` only after its tests pass: the proxy DHCP answers, the TFTP downloads and the log's account of a network boot.
+
+Each published image is also tagged with its date and commit, for example `ghcr.io/trelfer/wimguardium:2026.12.18-436ce84` ([all tags](https://github.com/Trelfer/wimguardium/pkgs/container/wimguardium)). If a new image misbehaves, run the previous tag in place of `latest` until a fixed one is out, and [open an issue](https://github.com/Trelfer/wimguardium/issues) naming both tags.
 
 ## Best practices
 

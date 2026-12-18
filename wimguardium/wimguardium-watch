@@ -15,8 +15,16 @@
 # The fallback list is /config/boot-fallback: one file per device ("<mac>,set:fallback"),
 # read by wimguardium-proxydhcp at each request. Entries expire (see the entrypoint), so a device
 # that was updated in the meantime goes back to the default boot manager.
+#
+# WDS stall: WDS's network boot program (wdsmgfw.efi) passed Secure Boot and asked for the boot
+# manager ("proxydhcp handoff"), but nothing asked for the boot configuration within GRACE
+# seconds. That device goes on the direct-boot list, /config/boot-direct (one file per device,
+# "<mac>"), and gets the boot manager straight away from its next network boot. This needs
+# no setting: the device still boots, only its WinPE download is slower. Entries expire like
+# the fallback list's.
 set -u
 FALLBACK_DIR=/config/boot-fallback
+DIRECT_DIR=/config/boot-direct
 ERAS_FILE=/config/serve/.eras
 GRACE=30
 RERUN=300   # seconds after its boot manager ran in which a client's re-download is ignored
@@ -29,7 +37,7 @@ for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/li
 say(){ log "$@"; }
 eras(){ read -r def fb < "$ERAS_FILE" 2>/dev/null; echo "${def:-?} ${fb:-}"; }
 
-declare -A ip_mac pend_t pend_kind ran
+declare -A ip_mac pend_t pend_kind ran wds_t
 mac_of(){
   if [ -n "${ip_mac[$1]:-}" ]; then echo "${ip_mac[$1]}"
   else ip neigh show "$1" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "lladdr") {print $(i + 1); exit}}'; fi
@@ -37,6 +45,21 @@ mac_of(){
 accepted(){  # accepted IP: its boot manager passed Secure Boot and asked for its configuration
   say "$1: boot manager accepted by Secure Boot and running"
   ran[$1]=$(date +%s); unset "pend_t[$1]" "pend_kind[$1]"
+}
+bcd_seen(){  # bcd_seen IP: a boot manager asked for its configuration
+  unset "wds_t[$1]"
+  [ -n "${pend_t[$1]:-}" ] && accepted "$1"
+}
+stalled(){  # stalled IP: WDS's network boot program ran, the boot manager it started did not
+  local ip="$1" mac; mac=$(mac_of "$ip")
+  say "$ip${mac:+ ($mac)}: WDS's network boot program started the boot manager, which asked for nothing more"
+  if [ -n "$mac" ]; then
+    echo "$mac" > "$DIRECT_DIR/${mac//:/-}"
+    say "  it gets the boot manager directly from its next network boot (added to the direct-boot list;"
+    say "  WinPE then downloads one block at a time)"
+  else
+    say "  its MAC address is unknown here, so it was not added to the direct-boot list"
+  fi
 }
 refused(){  # refused IP KIND
   local ip="$1" kind="$2" mac def fb
@@ -69,9 +92,13 @@ while :; do
       "proxydhcp boot "*)
         # "proxydhcp boot MAC IP FILE": a new network boot of this device
         set -- $line; mac=$3 ip=$4 f=$5
-        ip_mac[$ip]=$mac; unset "ran[$ip]" "pend_t[$ip]" "pend_kind[$ip]"
+        ip_mac[$ip]=$mac; unset "ran[$ip]" "pend_t[$ip]" "pend_kind[$ip]" "wds_t[$ip]"
         read -r def fb <<<"$(eras)"
-        say "$mac: network boot, offered the $([[ "$f" == *-fallback.efi ]] && echo "$fb" || echo "$def") boot manager$([[ "$f" == wdsmgfw* ]] && echo " (WDS start, fast WinPE download)")" ;;
+        say "$mac: network boot, offered the $([[ "$f" == *-fallback.efi ]] && echo "$fb" || echo "$def") boot manager$(if [[ "$f" == wdsmgfw* ]]; then echo " (WDS start, fast WinPE download)"; elif [ -f "$DIRECT_DIR/${mac//:/-}" ]; then echo " (direct start: its WDS start stalled before)"; fi)" ;;
+      "proxydhcp handoff "*)
+        # "proxydhcp handoff MAC IP FILE": WDS's network boot program passed Secure Boot and runs
+        set -- $line; ip_mac[$4]=$3
+        accepted "$4"; wds_t[$4]=$(date +%s) ;;
       "proxydhcp skip "*)
         set -- $line
         say "$3: network boot ignored: not a 64-bit UEFI device (${4//-/ })" ;;
@@ -91,11 +118,11 @@ while :; do
           *"/sources/boot.wim to "*)
             say "$ip: WinPE downloaded; it installs from the share next" ;;
           *"/bcd to "*)
-            [ -n "${pend_t[$ip]:-}" ] && accepted "$ip" ;;
+            bcd_seen "$ip" ;;
         esac ;;
       *"/bcd not found for "*)
         ip=${line##* }
-        [ -n "${pend_t[$ip]:-}" ] && accepted "$ip" ;;
+        bcd_seen "$ip" ;;
       *"dnsmasq"*"error"*|*"dnsmasq"*"failed"*|*"dnsmasq"*"warning"*|*"dnsmasq"*"started"*|*"bad "*)
         # Size probes and the boot manager looking for optional files are normal.
         case "$line" in
@@ -112,5 +139,8 @@ while :; do
       k=${pend_kind[$ip]}; unset "pend_t[$ip]" "pend_kind[$ip]"
       refused "$ip" "$k"
     fi
+  done
+  for ip in "${!wds_t[@]}"; do
+    if [ $(( now - wds_t[$ip] )) -ge $GRACE ]; then unset "wds_t[$ip]"; stalled "$ip"; fi
   done
 done

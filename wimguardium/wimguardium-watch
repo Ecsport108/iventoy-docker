@@ -5,7 +5,8 @@
 # Secure Boot, and gives them the other one from their next network boot on.
 #
 # How a refusal shows: a device downloads bootmgfw.efi (clients first open each file just to
-# learn its size, then abort; dnsmasq logs the abort and a "sent" for that probe), then
+# learn its size, then abort; dnsmasq logs that as "failed sending", and "sent" only for
+# complete downloads), then
 # its firmware checks the signature. If the check passes, the boot manager runs and at once
 # asks for its boot configuration (\boot\bcd). A device that downloaded a boot manager but
 # asked for nothing within GRACE seconds was refused (or switched off at that moment, which
@@ -28,7 +29,7 @@ for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/li
 say(){ log "$@"; }
 eras(){ read -r def fb < "$ERAS_FILE" 2>/dev/null; echo "${def:-?} ${fb:-}"; }
 
-declare -A ip_mac pend_t pend_kind ran probe
+declare -A ip_mac pend_t pend_kind ran
 mac_of(){
   if [ -n "${ip_mac[$1]:-}" ]; then echo "${ip_mac[$1]}"
   else ip neigh show "$1" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "lladdr") {print $(i + 1); exit}}'; fi
@@ -77,13 +78,9 @@ while :; do
       "proxydhcp "*) ;;
       "wimguardium-proxydhcp: "*|"dnsmasq: "*)
         echo "$line" >&2 ;;   # fatal start-up errors
-      *"dnsmasq-tftp"*"error "*" received from "*)
-        probe[${line##* }]=1 ;;   # a size probe ends with an abort, then dnsmasq logs "sent"
       *"dnsmasq-tftp"*"sent "*" to "*)
         ip=${line##* to }
-        if [ -n "${probe[$ip]:-}" ]; then
-          unset "probe[$ip]"        # just the probe
-        else case "$line" in
+        case "$line" in
           *"/bootmgfw.efi to "*|*"/bootmgfw-fallback.efi to "*)
             # The running boot manager reads its own file again: not a new boot.
             if [ $(( $(date +%s) - ${ran[$ip]:-0} )) -ge $RERUN ]; then
@@ -94,7 +91,7 @@ while :; do
             say "$ip: WinPE downloaded; it installs from the share next" ;;
           *"/bcd to "*)
             [ -n "${pend_t[$ip]:-}" ] && accepted "$ip" ;;
-        esac; fi ;;
+        esac ;;
       *"/bcd not found for "*)
         ip=${line##* }
         [ -n "${pend_t[$ip]:-}" ] && accepted "$ip" ;;

@@ -35,11 +35,11 @@ jobs:
       # fall back to Amazon's mirror of the same official image.
       - name: Pull the base image
         run: |
-          base=ubuntu:24.04
+          base=ubuntu:26.04
           for wait in 30 90 0; do
             docker pull -q "$base" && break
             if [ "$wait" = 0 ]; then
-              base=public.ecr.aws/docker/library/ubuntu:24.04
+              base=public.ecr.aws/docker/library/ubuntu:26.04
               echo "::warning::Docker Hub refused the pull; using $base"
               docker pull -q "$base"
             else sleep "$wait"; fi

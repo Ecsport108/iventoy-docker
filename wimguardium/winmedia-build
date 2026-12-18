@@ -21,7 +21,7 @@
 #   --dry-run        resolve + decide only; download/build nothing
 #
 # <out>/.built records "<release> <build.ubr> <media>" of what the folder holds.
-# Deps: curl, cabextract, xmlstarlet, wimlib-imagex (wimtools), sha1sum/sha256sum.
+# Deps: curl, aria2c, cabextract, xmlstarlet, wimlib-imagex (wimtools), sha1sum/sha256sum.
 set -Eeuo pipefail
 
 # ----------------------------------------------------------------- args
@@ -170,54 +170,27 @@ verify_esd(){
   else warn "catalog gave no hash for this ESD; cannot verify integrity"; return 0; fi
 }
 ESD="$WORK/$FILE"
-# The delivery CDN serves the ESD over plain HTTP, and a long transfer can arrive full size with
-# a few MB of wrong bytes somewhere in it, or stall indefinitely. So the file is fetched in
-# pieces, each with a stall cutoff and its own retries. If the whole-file hash then fails, every
-# piece is fetched again and compared; where the two disagree a third fetch decides (two of three
-# must match) and the right bytes are written in place. Only a file matching the catalog hash is
-# ever used.
-PIECE=$((64 * 1024 * 1024))
-# fetch_piece N FILE: piece N of the ESD into FILE, complete, or fail after 5 tries.
-fetch_piece(){
-  local a=$(( $1 * PIECE )) b t
-  b=$(( a + PIECE - 1 )); [ "$b" -lt "$SIZE" ] || b=$(( SIZE - 1 ))
-  for t in 1 2 3 4 5; do
-    curl -fsS -A "$UA" --connect-timeout 30 --speed-limit 102400 --speed-time 60 -r "$a-$b" -o "$2" "$URL" 2>/dev/null \
-      && [ "$(stat -c %s "$2")" -eq $(( b - a + 1 )) ] && return 0
-    sleep $(( t * 5 ))
-  done
-  return 1
-}
-piece_sum(){ dd if="$ESD" bs="$PIECE" skip="$1" count=1 2>/dev/null | sha256sum | cut -d' ' -f1; }
+# The delivery CDN serves the ESD over plain HTTP only. aria2 fetches it as parallel 64 MB
+# pieces, retries pieces that fail or stall, and checks the catalog hash itself; a file that
+# fails the hash is discarded and downloaded again. Only a file matching the catalog hash is used.
 if [ -f "$ESD" ] && verify_esd "$ESD"; then
   log "reusing verified ESD in cache"
 else
-  [[ "$SIZE" =~ ^[0-9]+$ ]] && [ "$SIZE" -gt 0 ] || die "catalog gave no size for this ESD"
-  pieces=$(( (SIZE + PIECE - 1) / PIECE )); tmp="$WORK/.piece"; tmp2="$WORK/.piece2"
-  log "downloading ESD ($((SIZE/1024/1024)) MB, $pieces pieces)"
-  rm -f "$ESD"; : > "$ESD"
-  for ((i = 0; i < pieces; i++)); do
-    fetch_piece "$i" "$tmp" || { rm -f "$ESD" "$tmp"; die "ESD download failed (piece $((i + 1)) of $pieces)"; }
-    cat "$tmp" >> "$ESD"
+  sum=(); if [ -n "$SHA256" ]; then sum=(--checksum="sha-256=$SHA256"); elif [ -n "$SHA1" ]; then sum=(--checksum="sha-1=$SHA1"); fi
+  dl_ok=0
+  for attempt in 1 2 3; do
+    log "downloading ESD ($((SIZE/1024/1024)) MB) (attempt $attempt)"
+    rm -f "$ESD" "$ESD.aria2"
+    rc=0
+    aria2c -q -d "$WORK" -o "$FILE" -x 8 -s 8 -k 64M --file-allocation=none \
+      --allow-overwrite=true --auto-file-renaming=false --connect-timeout=30 --timeout=60 \
+      --lowest-speed-limit=100K --max-tries=5 --retry-wait=5 -U "$UA" "${sum[@]}" "$URL" || rc=$?
+    if [ "$rc" = 0 ] && verify_esd "$ESD"; then dl_ok=1; break; fi
+    case "$rc" in 0|32) log "download attempt $attempt failed: hash mismatch";;
+                  *) log "download attempt $attempt failed: transfer (aria2 exit $rc)";; esac
   done
-  for round in 1 2; do
-    verify_esd "$ESD" && break
-    log "ESD hash mismatch; checking every piece again (repair round $round)"
-    fixed=0
-    for ((i = 0; i < pieces; i++)); do
-      fetch_piece "$i" "$tmp" || continue
-      have=$(piece_sum "$i"); new=$(sha256sum "$tmp" | cut -d' ' -f1)
-      [ "$new" = "$have" ] && continue
-      fetch_piece "$i" "$tmp2" || continue
-      third=$(sha256sum "$tmp2" | cut -d' ' -f1)
-      if [ "$third" = "$new" ]; then
-        dd if="$tmp" of="$ESD" bs="$PIECE" seek="$i" conv=notrunc 2>/dev/null; fixed=$((fixed + 1))
-      fi
-    done
-    log "repair round $round: replaced $fixed piece(s)"
-  done
-  rm -f "$tmp" "$tmp2"
-  verify_esd "$ESD" || { rm -f "$ESD"; die "ESD failed hash verification after repair"; }
+  rm -f "$ESD.aria2"
+  [ "$dl_ok" = 1 ] || { rm -f "$ESD"; die "ESD download failed hash verification after 3 attempts"; }
   log "ESD verified against the catalog hash"
 fi
 

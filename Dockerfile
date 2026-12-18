@@ -14,7 +14,7 @@ FROM ${BASE}
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates curl procps iproute2 \
+      ca-certificates curl aria2 procps iproute2 \
       dnsmasq-base samba \
       wimtools cabextract xmlstarlet openssl osslsigncode \
       p7zip-full jq rsync libwin-hivex-perl libhivex-bin \
